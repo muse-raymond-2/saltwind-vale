@@ -1,0 +1,3128 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Saltwind Vale — an open-world courier adventure</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: #17251f; overflow: hidden;
+    font-family: Georgia, 'Times New Roman', serif;
+  }
+  #wrap {
+    height: 100%; display: flex;
+    align-items: center; justify-content: center;
+    background: radial-gradient(circle at 50% 35%, #2c463a 0%, #17251f 72%);
+  }
+  canvas {
+    width: min(100vw, 177.78vh); height: auto;
+    aspect-ratio: 16 / 9; display: block;
+    box-shadow: 0 24px 80px rgba(0,0,0,.55);
+    border-radius: 6px; cursor: crosshair;
+  }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="1280" height="720"></canvas></div>
+<script>
+'use strict';
+/* ================================================================
+   SALTWIND VALE
+   A hand-drawn open-world courier adventure in one file.
+   Cross a living valley on foot or by horse cart: deliver parcels
+   between villages, a windmill, a lighthouse, a castle and a lake
+   dock. Every pixel is drawn in code; there are no assets and no
+   network requests, so the game plays straight from file://.
+
+   Contents
+     1. Constants, seeded random, small maths helpers
+     2. World geography: coast, river, roads, places, people
+     3. Scatter generation: trees, flowers, rocks, fences, fields
+     4. Terrain painting: biomes, water, roads, bridge
+     5. Entity painting: buildings, landmarks, animals, people
+     6. The courier and the horse cart
+     7. HUD, minimap, parchment map, title screen
+     8. Input, movement, collision, quests, sound
+     9. Screenshot poses and the main loop
+   ================================================================ */
+
+/* ---------------- 1. Constants and helpers ---------------- */
+const VIEW_W = 1280, VIEW_H = 720;          // canvas size
+const WORLD_W = 4200, WORLD_H = 3000;       // the vale is ~3x the screen
+const TAU = Math.PI * 2;
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+// Deterministic random: the same valley grows on every visit, and
+// screenshot poses render identically every time.
+let seed = 20261224;
+function rnd() {
+  seed |= 0; seed = (seed + 0x6D2B79F5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
+function rr(a, b) { return a + rnd() * (b - a); }
+function pick(list) { return list[Math.floor(rnd() * list.length)]; }
+function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+function lerp(a, b, t) { return a + (b - a) * t; }
+function dist(x1, y1, x2, y2) { return Math.hypot(x2 - x1, y2 - y1); }
+function angleTo(x1, y1, x2, y2) { return Math.atan2(y2 - y1, x2 - x1); }
+// Smooth 0..1 wobble used for wandering villagers and animals.
+function wander(t, phase, radius) {
+  return {
+    x: Math.sin(t * 0.21 + phase) * radius +
+       Math.sin(t * 0.073 + phase * 2.1) * radius * 0.6,
+    y: Math.cos(t * 0.17 + phase * 1.3) * radius * 0.62
+  };
+}
+// Distance from a point to a segment (river and road maths).
+function segDist(px, py, ax, ay, bx, by) {
+  const dx = bx - ax, dy = by - ay;
+  const len2 = dx * dx + dy * dy || 1;
+  let t = ((px - ax) * dx + (py - ay) * dy) / len2;
+  t = clamp(t, 0, 1);
+  return dist(px, py, ax + dx * t, ay + dy * t);
+}
+function polyDist(px, py, pts) {
+  let best = 1e9;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const d = segDist(px, py, pts[i][0], pts[i][1],
+                      pts[i + 1][0], pts[i + 1][1]);
+    if (d < best) best = d;
+  }
+  return best;
+}
+function roundRect(c, x, y, w, h, r) {
+  c.beginPath();
+  c.moveTo(x + r, y);
+  c.arcTo(x + w, y, x + w, y + h, r);
+  c.arcTo(x + w, y + h, x, y + h, r);
+  c.arcTo(x, y + h, x, y, r);
+  c.arcTo(x, y, x + w, y, r);
+  c.closePath();
+}
+function ellipse(c, x, y, rx, ry, rot) {
+  c.beginPath();
+  c.ellipse(x, y, rx, ry, rot || 0, 0, TAU);
+}
+function shadowEllipse(x, y, rx, ry, alpha) {
+  ctx.fillStyle = 'rgba(38,52,34,' + (alpha || 0.22) + ')';
+  ellipse(ctx, x + rx * 0.35, y + ry * 0.4, rx, ry, 0);
+  ctx.fill();
+}
+
+/* ---------------- 2. World geography ---------------- */
+// The sea bites into the west edge; shoreX gives the waterline.
+function shoreX(y) {
+  return 500 + Math.sin(y * 0.0016) * 90 + Math.sin(y * 0.0042) * 34;
+}
+// The River Salt winds from the lake down to the sea.
+const RIVER = [
+  [2640, 760], [2340, 890], [2060, 1005], [1825, 1155],
+  [1605, 1355], [1405, 1575], [1185, 1825], [905, 2045],
+  [660, 2235], [430, 2375], [300, 2460]
+];
+// The one bridge, where the Millbrook road crosses the river.
+const BRIDGE = { ax: 1588, ay: 1392, bx: 1838, by: 1138 };
+// Dirt roads stitch every named place into one crossable route.
+const ROADS = [
+  // Bramblewick -> bridge -> Millbrook (the main east road)
+  [[1280, 2090], [1450, 1930], [1560, 1740], [1588, 1392],
+   [1838, 1138], [2030, 1210], [2210, 1330], [2300, 1410]],
+  // Bramblewick -> lighthouse coast road
+  [[1280, 2090], [1080, 2160], [900, 2240], [760, 2300], [690, 2330]],
+  // Millbrook -> windmill -> castle
+  [[2300, 1410], [2340, 1240], [2380, 1110], [2300, 920],
+   [2210, 700], [2140, 520], [2120, 455]],
+  // Millbrook -> lake dock
+  [[2300, 1410], [2520, 1320], [2720, 1180], [2860, 1030], [2920, 960]],
+  // Castle -> lake north shore -> east hamlet
+  [[2120, 455], [2480, 430], [2850, 470], [3220, 560],
+   [3520, 760], [3660, 1020], [3680, 1240]],
+  // East hamlet -> south meadows -> Bramblewick
+  [[3680, 1240], [3560, 1620], [3220, 1960], [2780, 2200],
+   [2280, 2310], [1780, 2280], [1420, 2170], [1280, 2090]],
+  // Bramblewick -> pine forest shrine
+  [[1280, 2090], [1240, 1780], [1300, 1480], [1420, 1180], [1500, 980]]
+];
+// The lake, high in the north-east.
+const LAKE = { x: 3180, y: 760, rx: 620, ry: 360 };
+// Named places: labels for the map, dots for the minimap.
+const PLACES = [
+  { name: 'Bramblewick', x: 1280, y: 2090, kind: 'village' },
+  { name: 'Millbrook', x: 2300, y: 1410, kind: 'village' },
+  { name: 'Saltwind Lighthouse', x: 655, y: 2290, kind: 'lighthouse' },
+  { name: 'Tomas\u2019 Windmill', x: 2380, y: 1085, kind: 'windmill' },
+  { name: 'Castle Aurel', x: 2120, y: 420, kind: 'castle' },
+  { name: 'Mirror Lake Dock', x: 2920, y: 955, kind: 'dock' },
+  { name: 'Eastmere Hamlet', x: 3680, y: 1240, kind: 'village' },
+  { name: 'Pine Shrine', x: 1500, y: 965, kind: 'shrine' }
+];
+// Houses: [x, y, width, wall colour, roof colour]
+const HOUSES = [
+  // Bramblewick, the starting village
+  [1085, 1985, 118, '#f3e3c2', '#b5533c'], [1245, 1945, 132, '#f7ead0', '#8a5a3b'],
+  [1420, 1975, 112, '#efe0bd', '#a34a38'], [1050, 2165, 126, '#f6e8cb', '#7d6a4f'],
+  [1455, 2160, 122, '#f2e2c0', '#b5533c'], [1180, 2245, 108, '#f8ecd4', '#96502f'],
+  [1370, 2265, 116, '#efe3c6', '#7d6a4f'],
+  // Millbrook
+  [2145, 1315, 116, '#f4e5c4', '#96502f'], [2305, 1290, 128, '#f7ead0', '#b5533c'],
+  [2465, 1335, 110, '#efe0bd', '#8a5a3b'], [2180, 1510, 120, '#f6e8cb', '#a34a38'],
+  [2430, 1525, 114, '#f2e2c0', '#7d6a4f'],
+  // Eastmere hamlet
+  [3555, 1145, 114, '#f3e3c2', '#b5533c'], [3725, 1120, 122, '#f7ead0', '#8a5a3b'],
+  [3600, 1345, 110, '#efe0bd', '#96502f'], [3785, 1330, 106, '#f6e8cb', '#a34a38'],
+  // Scattered farmsteads
+  [1860, 1960, 112, '#f4e5c4', '#96502f'], [2620, 2050, 118, '#f7ead0', '#b5533c'],
+  [3120, 1660, 112, '#efe0bd', '#7d6a4f'], [980, 1180, 108, '#f6e8cb', '#8a5a3b'],
+  [1720, 640, 110, '#f2e2c0', '#a34a38'], [3300, 2400, 116, '#f3e3c2', '#96502f']
+];
+// Market stalls: [x, y, awning colour]
+const STALLS = [
+  [1215, 2075, '#c94f42'], [1335, 2070, '#3f7d8c'], [1275, 2155, '#d9a441'],
+  [2260, 1405, '#7a9e43'], [2365, 1460, '#c94f42'], [3650, 1235, '#3f7d8c']
+];
+// Villagers with homes, clothes and something to say.
+const NPCS = [
+  { name: 'June the Postmistress', x: 1280, y: 2025, coat: '#7a4a8c', hat: '#4c2f5e',
+    line: 'Every parcel in the vale passes through my hands, dear.' },
+  { name: 'Mara the Baker', x: 1240, y: 2105, coat: '#c94f42', hat: '#f3e3c2',
+    line: 'Warm buns! Mind you don\u2019t squash them under the letters.' },
+  { name: 'Old Fenwick', x: 1395, y: 2095, coat: '#5d6e4e', hat: '#8a5a3b',
+    line: 'Walked to the castle in \u201962. Uphill both ways, mind.' },
+  { name: 'Pip', x: 1145, y: 2130, coat: '#d9a441', hat: '#3f7d8c',
+    line: 'Race you to the bridge! No fair using the cart.' },
+  { name: 'Tomas the Miller', x: 2435, y: 1135, coat: '#8a5a3b', hat: '#f3e3c2',
+    line: 'Sails turn, stones grind, the whole vale eats.' },
+  { name: 'Elias the Keeper', x: 735, y: 2355, coat: '#2e4a66', hat: '#1d3247',
+    line: 'Salt wind, gull cries, and a lamp that never sleeps.' },
+  { name: 'Captain Rowan', x: 2120, y: 520, coat: '#8c2f39', hat: '#5e1f26',
+    line: 'State your business, courier. Then state it faster.' },
+  { name: 'Wren the Fisher', x: 2895, y: 1005, coat: '#3f7d8c', hat: '#d9a441',
+    line: 'Mirror Lake gives up a trout for every patient soul.' },
+  { name: 'Sella', x: 2330, y: 1445, coat: '#7a9e43', hat: '#c94f42',
+    line: 'Millbrook flour, Bramblewick honey. Best of both.' },
+  { name: 'Brother Anselm', x: 1500, y: 1015, coat: '#6b5b73', hat: '#463a4d',
+    line: 'The pines keep their counsel. So do I, mostly.' },
+  { name: 'Greta', x: 3685, y: 1275, coat: '#b5533c', hat: '#f3e3c2',
+    line: 'Eastmere is quiet, and we like it that way.' },
+  { name: 'Hob the Carter', x: 1360, y: 2195, coat: '#4e6e5d', hat: '#8a5a3b',
+    line: 'That cart\u2019s yours while you carry the post. Treat Bess kind.' }
+];
+// The delivery chain that pulls the player across the whole vale.
+const QUESTS = [
+  { title: 'Warm buns for Mara',
+    text: 'Deliver the parcel to Mara the Baker at Bramblewick market',
+    x: 1240, y: 2105, reward: 12, who: 'Mara the Baker',
+    done: 'Still warm! You are a marvel, courier.' },
+  { title: 'Flour for the mill',
+    text: 'Take the grain sack to Tomas at the windmill',
+    x: 2435, y: 1135, reward: 30, who: 'Tomas the Miller',
+    done: 'Good grain. The sails will sing tonight.' },
+  { title: 'Letters for the keeper',
+    text: 'Carry the letters to Elias at Saltwind Lighthouse',
+    x: 735, y: 2355, reward: 45, who: 'Elias the Keeper',
+    done: 'News from my sister. Bless your boots.' },
+  { title: 'Medicine for the castle',
+    text: 'Bring the medicine chest to Captain Rowan at Castle Aurel',
+    x: 2120, y: 520, reward: 60, who: 'Captain Rowan',
+    done: 'The garrison thanks you. So do I, quietly.' },
+  { title: 'Nets for Wren',
+    text: 'Deliver the fishing nets to Wren at Mirror Lake Dock',
+    x: 2895, y: 1005, reward: 55, who: 'Wren the Fisher',
+    done: 'Fine knots! Trout for supper, on me.' },
+  { title: 'The long way home',
+    text: 'Return the sealed parcel to June in Bramblewick',
+    x: 1280, y: 2025, reward: 80, who: 'June the Postmistress',
+    done: 'A full round of the vale. The post is proud of you.' }
+];
+
+/* ---------------- 3. Scatter generation ---------------- */
+// Is a point in water (sea, lake, river away from the bridge)?
+function inWater(x, y, pad) {
+  pad = pad || 0;
+  if (x < shoreX(y) + pad) return true;
+  const lx = (x - LAKE.x) / (LAKE.rx + pad);
+  const ly = (y - LAKE.y) / (LAKE.ry + pad);
+  if (lx * lx + ly * ly < 1) return true;
+  if (polyDist(x, y, RIVER) < 52 + pad &&
+      segDist(x, y, BRIDGE.ax, BRIDGE.ay, BRIDGE.bx, BRIDGE.by) > 78) {
+    return true;
+  }
+  return false;
+}
+function onRoad(x, y, pad) {
+  for (const road of ROADS) {
+    if (polyDist(x, y, road) < (pad || 46)) return true;
+  }
+  return false;
+}
+function nearPlace(x, y, pad) {
+  for (const p of PLACES) if (dist(x, y, p.x, p.y) < pad) return true;
+  for (const h of HOUSES) if (dist(x, y, h[0], h[1]) < pad * 0.8) return true;
+  return false;
+}
+// Trees cluster into forests; a few loners dot the meadows.
+const trees = [];
+function plantForest(cx, cy, rx, ry, count, kind) {
+  let planted = 0, guard = 0;
+  while (planted < count && guard++ < count * 30) {
+    const a = rnd() * TAU, r = Math.sqrt(rnd());
+    const x = cx + Math.cos(a) * rx * r;
+    const y = cy + Math.sin(a) * ry * r;
+    if (inWater(x, y, 26) || onRoad(x, y, 58) || nearPlace(x, y, 130)) continue;
+    trees.push({ x, y, s: rr(0.75, 1.35), kind,
+                 hue: rr(-14, 14), phase: rr(0, TAU) });
+    planted++;
+  }
+}
+plantForest(1350, 720, 620, 430, 210, 'pine');    // northern pinewood
+plantForest(3450, 1750, 520, 430, 150, 'oak');    // eastern oakwood
+plantForest(900, 1520, 330, 380, 95, 'pine');     // west pines
+plantForest(2750, 2550, 620, 330, 110, 'oak');    // southern grove
+plantForest(2050, 2550, 420, 260, 55, 'birch');
+for (let i = 0; i < 130; i++) {                    // meadow loners
+  const x = rr(650, WORLD_W - 120), y = rr(160, WORLD_H - 140);
+  if (inWater(x, y, 30) || onRoad(x, y, 62) || nearPlace(x, y, 150)) continue;
+  trees.push({ x, y, s: rr(0.8, 1.3), kind: pick(['oak', 'birch', 'apple']),
+               hue: rr(-14, 14), phase: rr(0, TAU) });
+}
+// Ground detail: grass tufts, flowers, pebbles, bushes, rocks.
+const tufts = [], flowers = [], bushes = [], rocks = [];
+for (let i = 0; i < 2600; i++) {
+  const x = rr(560, WORLD_W - 60), y = rr(60, WORLD_H - 60);
+  if (inWater(x, y, 6)) continue;
+  tufts.push({ x, y, s: rr(0.7, 1.5), tone: rnd() });
+}
+const FLOWER_COLOURS = ['#e86a92', '#f2c14e', '#f6f0e0', '#9b7ed9', '#e8833a'];
+for (let i = 0; i < 900; i++) {
+  const cx = pick([1500, 2050, 2900, 1100, 3350]) + rr(-520, 520);
+  const cy = pick([1750, 2350, 2050, 2550, 1500]) + rr(-380, 380);
+  if (inWater(cx, cy, 8) || onRoad(cx, cy, 40)) continue;
+  flowers.push({ x: cx, y: cy, c: pick(FLOWER_COLOURS), s: rr(0.7, 1.3) });
+}
+for (let i = 0; i < 340; i++) {
+  const x = rr(620, WORLD_W - 90), y = rr(110, WORLD_H - 110);
+  if (inWater(x, y, 16) || onRoad(x, y, 54) || nearPlace(x, y, 105)) continue;
+  bushes.push({ x, y, s: rr(0.7, 1.5), hue: rr(-12, 12) });
+}
+for (let i = 0; i < 260; i++) {
+  // Rocks favour the highland and the coast.
+  const coast = rnd() < 0.45;
+  const x = coast ? shoreX(rr(0, WORLD_H)) + rr(10, 190) : rr(900, WORLD_W - 90);
+  const y = coast ? rr(120, WORLD_H - 120) : rr(70, 620);
+  if (inWater(x, y, -8) || onRoad(x, y, 50)) continue;
+  rocks.push({ x, y, s: rr(0.6, 1.9), rot: rr(0, TAU) });
+}
+// Crop fields near the villages: [x, y, w, h, rotation, crop colour]
+const FIELDS = [
+  [1620, 2240, 380, 230, 0.12, '#d9b45c'], [950, 2380, 330, 210, -0.08, '#8fae4e'],
+  [1960, 1580, 360, 220, 0.2, '#c9a24e'], [2660, 1620, 340, 230, -0.14, '#7fa653'],
+  [3000, 2220, 400, 240, 0.06, '#d9b45c'], [3450, 820, 330, 210, 0.3, '#8fae4e'],
+  [1700, 830, 320, 200, -0.2, '#b7a24e'], [900, 760, 300, 200, 0.15, '#7fa653']
+];
+// Fences around fields and village greens: [x1, y1, x2, y2]
+const FENCES = [
+  [1030, 1905, 1030, 2210], [1030, 2210, 1180, 2210], [1520, 1905, 1520, 2200],
+  [1520, 2200, 1390, 2200], [2080, 1260, 2080, 1560], [2540, 1260, 2540, 1580],
+  [1450, 2135, 1810, 2185], [1450, 2345, 1810, 2395], [2550, 2020, 2860, 2070],
+  [2320, 985, 2500, 985], [2320, 985, 2320, 1180], [620, 2420, 820, 2420]
+];
+// Sheep and deer graze the meadows.
+const animals = [];
+for (let i = 0; i < 26; i++) {
+  const cx = pick([1750, 2500, 3050, 1150]) + rr(-360, 360);
+  const cy = pick([2050, 1900, 2350, 1650]) + rr(-260, 260);
+  if (inWater(cx, cy, 30) || onRoad(cx, cy, 60)) continue;
+  animals.push({ x: cx, y: cy, kind: rnd() < 0.68 ? 'sheep' : 'deer',
+                 phase: rr(0, TAU), s: rr(0.85, 1.15) });
+}
+// Boats: two on the lake, one fishing off the coast.
+const boats = [
+  { x: 3120, y: 720, rot: 0.4, sail: '#f6f0e0', hull: '#8a5a3b', lake: true },
+  { x: 3380, y: 850, rot: -0.7, sail: '#e8b4a0', hull: '#6b4a2f', lake: true },
+  { x: 330, y: 2050, rot: 0.2, sail: '#f6f0e0', hull: '#7d4a35', lake: false },
+  { x: 260, y: 900, rot: -0.3, sail: '#dfe8ee', hull: '#5d4630', lake: false }
+];
+// Clouds drift east; their shadows sweep the fields below.
+const clouds = [];
+for (let i = 0; i < 26; i++) {
+  clouds.push({ x: rr(-300, WORLD_W), y: rr(-80, WORLD_H),
+                s: rr(0.38, 0.85), speed: rr(7, 16) });
+}
+// Birds cross the vale in loose chevrons.
+const flocks = [];
+for (let i = 0; i < 5; i++) {
+  flocks.push({ x: rr(0, WORLD_W), y: rr(300, 2400),
+                vx: rr(26, 40), phase: rr(0, TAU), n: 5 + Math.floor(rr(0, 4)) });
+}
+
+/* ---------------- Game state ---------------- */
+const state = {
+  mode: 'title',            // title | play | pause
+  time: 0,                  // seconds since load (ambient clock)
+  dayPhase: 0.32,           // 0 dawn .. 0.5 noon .. 1 dusk
+  coins: 0, parcels: 1,
+  questIndex: 0, questDone: false,
+  route: null,              // clicked route marker {x, y}
+  driving: false,
+  toast: null, toastUntil: 0,
+  bubble: null, bubbleUntil: 0,
+  mapOpen: false,
+  shot: 0                   // screenshot pose, 0 = normal play
+};
+const player = {
+  x: 1280, y: 2135, vx: 0, vy: 0, face: 1, dir: 'down',
+  walkPhase: 0, moving: false, speedNow: 0
+};
+const cart = { x: 1410, y: 2110, angle: -0.5, wheel: 0, speedNow: 0 };
+const camera = { x: player.x, y: player.y };
+const particles = [];       // dust, sparkles, chimney smoke handled apart
+function toast(text, seconds) {
+  state.toast = text;
+  state.toastUntil = state.time + (seconds || 3.4);
+}
+function bubble(x, y, text) {
+  state.bubble = { x, y, text };
+  state.bubbleUntil = state.time + 3.6;
+}
+
+/* ---------------- 4. Terrain painting ---------------- */
+function camLeft() { return camera.x - VIEW_W / 2; }
+function camTop() { return camera.y - VIEW_H / 2; }
+function visible(x, y, pad) {
+  pad = pad || 90;
+  return x > camLeft() - pad && x < camLeft() + VIEW_W + pad &&
+         y > camTop() - pad && y < camTop() + VIEW_H + pad;
+}
+// Paint one frame of ground: biomes first, then water and roads.
+function drawTerrain(t) {
+  const L = camLeft(), Tp = camTop();
+  // Meadow base with a soft north-to-south light fall.
+  const base = ctx.createLinearGradient(0, Tp, 0, Tp + VIEW_H);
+  base.addColorStop(0, '#8fbf62');
+  base.addColorStop(0.55, '#7cb356');
+  base.addColorStop(1, '#6da34c');
+  ctx.fillStyle = base;
+  ctx.fillRect(L - 40, Tp - 40, VIEW_W + 80, VIEW_H + 80);
+  // Rolling meadow patches, two greens, deterministic placement.
+  ctx.fillStyle = 'rgba(255,244,180,0.10)';
+  for (let i = 0; i < 46; i++) {
+    const px = ((i * 977) % WORLD_W), py = ((i * 613) % WORLD_H);
+    if (!visible(px, py, 420)) continue;
+    ellipse(ctx, px, py, 300 + (i % 5) * 70, 150 + (i % 3) * 55, i);
+    ctx.fill();
+  }
+  ctx.fillStyle = 'rgba(46,94,52,0.13)';
+  for (let i = 0; i < 38; i++) {
+    const px = ((i * 1231 + 400) % WORLD_W);
+    const py = ((i * 811 + 200) % WORLD_H);
+    if (!visible(px, py, 420)) continue;
+    ellipse(ctx, px, py, 260 + (i % 4) * 80, 140 + (i % 3) * 50, i * 1.7);
+    ctx.fill();
+  }
+  drawHighland();
+  drawForestFloors();
+  drawFields();
+  drawRiver(t);
+  drawSea(t);
+  drawLake(t);
+  drawRoads();
+  drawBridge();
+  drawGroundDetail();
+}
+// Rocky northern highland under Castle Aurel.
+function drawHighland() {
+  ctx.fillStyle = '#9aa06b';
+  ctx.beginPath();
+  ctx.moveTo(760, 0);
+  ctx.lineTo(WORLD_W, 0);
+  ctx.lineTo(WORLD_W, 300);
+  ctx.bezierCurveTo(3400, 470, 2900, 330, 2450, 500);
+  ctx.bezierCurveTo(2050, 640, 1650, 430, 1250, 560);
+  ctx.bezierCurveTo(980, 640, 820, 420, 760, 260);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(90,96,58,0.35)';
+  ctx.lineWidth = 3;
+  for (let i = 0; i < 7; i++) {
+    ctx.beginPath();
+    ctx.moveTo(900 + i * 60, 560 - i * 55);
+    ctx.bezierCurveTo(1900, 380 - i * 40, 3000, 430 - i * 45,
+                      WORLD_W - 80, 300 - i * 38);
+    ctx.stroke();
+  }
+  // Castle hill: stacked contour rings.
+  const rings = ['#87a95a', '#7d9f52', '#93b263', '#86aa5c'];
+  for (let i = 0; i < 4; i++) {
+    ctx.fillStyle = rings[i];
+    ellipse(ctx, 2120, 455, 330 - i * 62, 205 - i * 38, 0);
+    ctx.fill();
+  }
+  // Windmill knoll.
+  ctx.fillStyle = '#8ab45e';
+  ellipse(ctx, 2380, 1105, 250, 150, 0);
+  ctx.fill();
+  ctx.fillStyle = '#93ba66';
+  ellipse(ctx, 2380, 1095, 180, 105, 0);
+  ctx.fill();
+}
+// Dark earth under the tree canopies.
+function drawForestFloors() {
+  const floors = [
+    [1350, 720, 640, 450], [3450, 1750, 540, 450],
+    [900, 1520, 350, 400], [2750, 2550, 640, 350], [2050, 2550, 440, 280]
+  ];
+  ctx.fillStyle = 'rgba(43,84,48,0.30)';
+  for (const f of floors) {
+    if (!visible(f[0], f[1], 760)) continue;
+    ellipse(ctx, f[0], f[1], f[2], f[3], 0.2);
+    ctx.fill();
+  }
+}
+// Ploughed and sown fields with crop rows.
+function drawFields() {
+  for (const f of FIELDS) {
+    const [x, y, w, h, rot, colour] = f;
+    if (!visible(x, y, 460)) continue;
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(rot);
+    ctx.fillStyle = colour;
+    roundRect(ctx, -w / 2, -h / 2, w, h, 14);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(90,66,32,0.45)';
+    ctx.lineWidth = 4;
+    roundRect(ctx, -w / 2, -h / 2, w, h, 14);
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(70,52,24,0.28)';
+    ctx.lineWidth = 3;
+    for (let ry = -h / 2 + 16; ry < h / 2 - 8; ry += 22) {
+      ctx.beginPath();
+      ctx.moveTo(-w / 2 + 12, ry);
+      ctx.lineTo(w / 2 - 12, ry);
+      ctx.stroke();
+    }
+    ctx.fillStyle = 'rgba(255,250,220,0.20)';
+    for (let i = 0; i < 26; i++) {
+      const px = -w / 2 + ((i * 149) % w);
+      const py = -h / 2 + ((i * 97) % h);
+      ellipse(ctx, px, py, 16, 6, 0);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+}
+// The sea: gradient, foam line, drifting wave caps.
+function drawSea(t) {
+  const L = camLeft(), Tp = camTop();
+  if (L > 900) return;
+  const grad = ctx.createLinearGradient(L, 0, 760, 0);
+  grad.addColorStop(0, '#1d5f7a');
+  grad.addColorStop(0.7, '#2e87a8');
+  grad.addColorStop(1, '#57b3c4');
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.moveTo(L - 60, Tp - 60);
+  for (let y = Tp - 60; y <= Tp + VIEW_H + 60; y += 40) {
+    ctx.lineTo(shoreX(y), y);
+  }
+  ctx.lineTo(L - 60, Tp + VIEW_H + 60);
+  ctx.closePath();
+  ctx.fill();
+  // Sandy beach hugging the waterline.
+  ctx.strokeStyle = '#ecd9a4';
+  ctx.lineWidth = 64;
+  ctx.beginPath();
+  for (let y = Tp - 60; y <= Tp + VIEW_H + 60; y += 40) {
+    const x = shoreX(y) + 30;
+    if (y === Tp - 60) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.stroke();
+  ctx.strokeStyle = '#e2cb8f';
+  ctx.lineWidth = 22;
+  ctx.beginPath();
+  for (let y = Tp - 60; y <= Tp + VIEW_H + 60; y += 40) {
+    const x = shoreX(y) + 62;
+    if (y === Tp - 60) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.stroke();
+  // Animated foam scallops.
+  ctx.strokeStyle = 'rgba(255,255,255,0.75)';
+  ctx.lineWidth = 3.5;
+  for (let y = Tp - 40; y < Tp + VIEW_H + 40; y += 46) {
+    const wob = Math.sin(t * 1.6 + y * 0.02) * 7;
+    ctx.beginPath();
+    ctx.arc(shoreX(y) - 4 + wob, y, 17, -1.1, 1.1);
+    ctx.stroke();
+  }
+  // Wave caps out at sea.
+  ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+  ctx.lineWidth = 2.5;
+  for (let i = 0; i < 60; i++) {
+    const wx = ((i * 389) % 520) + Math.sin(t * 0.7 + i) * 9;
+    const wy = ((i * 271) % WORLD_H);
+    if (!visible(wx, wy, 60) || wx > shoreX(wy) - 40) continue;
+    ctx.beginPath();
+    ctx.arc(wx, wy, 15 + (i % 3) * 6, Math.PI * 1.08, Math.PI * 1.72);
+    ctx.stroke();
+  }
+}
+// Mirror Lake with a pale shore, reeds and sparkle.
+function drawLake(t) {
+  if (!visible(LAKE.x, LAKE.y, 760)) return;
+  ctx.fillStyle = '#e8d49c';
+  ellipse(ctx, LAKE.x, LAKE.y, LAKE.rx + 34, LAKE.ry + 30, 0);
+  ctx.fill();
+  const grad = ctx.createRadialGradient(
+    LAKE.x - 160, LAKE.y - 110, 80, LAKE.x, LAKE.y, LAKE.rx);
+  grad.addColorStop(0, '#6fc3cf');
+  grad.addColorStop(0.65, '#3f96b4');
+  grad.addColorStop(1, '#2c7d9e');
+  ctx.fillStyle = grad;
+  ellipse(ctx, LAKE.x, LAKE.y, LAKE.rx, LAKE.ry, 0);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,0.55)';
+  ctx.lineWidth = 3;
+  ellipse(ctx, LAKE.x, LAKE.y, LAKE.rx - 14, LAKE.ry - 12, 0);
+  ctx.stroke();
+  // Sun sparkles drifting on the surface.
+  ctx.fillStyle = 'rgba(255,255,255,0.5)';
+  for (let i = 0; i < 46; i++) {
+    const a = (i * 2.399) % TAU;
+    const r = ((i * 173) % 100) / 100;
+    const x = LAKE.x + Math.cos(a) * LAKE.rx * 0.88 * r +
+              Math.sin(t * 0.9 + i * 1.7) * 8;
+    const y = LAKE.y + Math.sin(a) * LAKE.ry * 0.88 * r;
+    ellipse(ctx, x, y, 13 + (i % 3) * 6, 2.6, 0);
+    ctx.fill();
+  }
+  // Reed beds around the rim.
+  ctx.strokeStyle = '#4e7d46';
+  ctx.lineWidth = 3;
+  for (let i = 0; i < 70; i++) {
+    const a = (i / 70) * TAU + Math.sin(i * 7.3) * 0.03;
+    const x = LAKE.x + Math.cos(a) * (LAKE.rx + 8);
+    const y = LAKE.y + Math.sin(a) * (LAKE.ry + 8);
+    if (!visible(x, y, 40)) continue;
+    for (let k = -1; k <= 1; k++) {
+      ctx.beginPath();
+      ctx.moveTo(x + k * 6, y);
+      ctx.quadraticCurveTo(x + k * 8, y - 18,
+                           x + k * 11 + Math.sin(t * 1.4 + i) * 3, y - 32);
+      ctx.stroke();
+    }
+  }
+  // The wooden dock reaching into the water.
+  ctx.save();
+  ctx.translate(2920, 960);
+  ctx.rotate(-0.62);
+  ctx.fillStyle = 'rgba(30,50,40,0.25)';
+  ctx.fillRect(-14, 8, 190, 40);
+  ctx.fillStyle = '#9a7350';
+  ctx.fillRect(-16, -20, 196, 40);
+  ctx.strokeStyle = 'rgba(70,48,28,0.6)';
+  ctx.lineWidth = 2;
+  for (let px = -16; px < 180; px += 24) {
+    ctx.beginPath(); ctx.moveTo(px, -20); ctx.lineTo(px, 20); ctx.stroke();
+  }
+  ctx.fillStyle = '#6b4a2f';
+  for (const px of [0, 70, 140, 172]) {
+    ellipse(ctx, px, -24, 7, 7, 0); ctx.fill();
+    ellipse(ctx, px, 24, 7, 7, 0); ctx.fill();
+  }
+  ctx.restore();
+}
+// The river: sandy banks, blue channel, flowing highlights.
+function strokePath(pts, width, colour) {
+  ctx.strokeStyle = colour;
+  ctx.lineWidth = width;
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(pts[0][0], pts[0][1]);
+  for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+  ctx.stroke();
+}
+function drawRiver(t) {
+  strokePath(RIVER, 128, '#e3d09a');       // banks
+  strokePath(RIVER, 104, '#57a8bf');       // shallow edge
+  strokePath(RIVER, 82, '#3588ab');        // deep channel
+  // Flowing light dashes along the current.
+  ctx.strokeStyle = 'rgba(255,255,255,0.45)';
+  ctx.lineWidth = 4;
+  ctx.setLineDash([26, 44]);
+  ctx.lineDashOffset = -t * 46;
+  ctx.beginPath();
+  ctx.moveTo(RIVER[0][0], RIVER[0][1]);
+  for (let i = 1; i < RIVER.length; i++) ctx.lineTo(RIVER[i][0], RIVER[i][1]);
+  ctx.stroke();
+  ctx.setLineDash([]);
+}
+// Dirt roads with worn edges and wheel ruts.
+function drawRoads() {
+  for (const road of ROADS) {
+    strokePath(road, 74, 'rgba(122,94,58,0.55)');
+    strokePath(road, 62, '#d9bc85');
+    strokePath(road, 48, '#e4c995');
+  }
+  // Pebble speckle along every road.
+  ctx.fillStyle = 'rgba(122,94,58,0.35)';
+  for (const road of ROADS) {
+    for (let i = 0; i < road.length - 1; i++) {
+      const [ax, ay] = road[i], [bx, by] = road[i + 1];
+      const steps = Math.floor(dist(ax, ay, bx, by) / 34);
+      for (let s = 0; s < steps; s++) {
+        const f = s / steps;
+        const x = lerp(ax, bx, f) + Math.sin(s * 12.9 + i) * 19;
+        const y = lerp(ay, by, f) + Math.cos(s * 9.1 + i) * 15;
+        if (!visible(x, y, 30)) continue;
+        ellipse(ctx, x, y, 4.5, 3, 0);
+        ctx.fill();
+      }
+    }
+  }
+  // Village greens: worn earth where the market stands.
+  for (const [gx, gy, gr] of [[1280, 2090, 175], [2300, 1410, 160],
+                              [3680, 1240, 140]]) {
+    if (!visible(gx, gy, 260)) continue;
+    ctx.fillStyle = 'rgba(217,188,133,0.65)';
+    ellipse(ctx, gx, gy, gr, gr * 0.72, 0);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(150,116,70,0.4)';
+    ctx.lineWidth = 5;
+    ellipse(ctx, gx, gy, gr - 8, (gr - 8) * 0.72, 0);
+    ctx.stroke();
+  }
+}
+// The stone-and-timber bridge over the River Salt.
+function drawBridge() {
+  if (!visible(1713, 1265, 420)) return;
+  const ang = angleTo(BRIDGE.ax, BRIDGE.ay, BRIDGE.bx, BRIDGE.by);
+  const len = dist(BRIDGE.ax, BRIDGE.ay, BRIDGE.bx, BRIDGE.by);
+  ctx.save();
+  ctx.translate((BRIDGE.ax + BRIDGE.bx) / 2, (BRIDGE.ay + BRIDGE.by) / 2);
+  ctx.rotate(ang);
+  // Shadow on the water, then the arched deck.
+  ctx.fillStyle = 'rgba(24,48,52,0.35)';
+  roundRect(ctx, -len / 2, -34, len, 86, 20);
+  ctx.fill();
+  ctx.fillStyle = '#c9b18a';
+  roundRect(ctx, -len / 2, -46, len, 92, 18);
+  ctx.fill();
+  ctx.fillStyle = '#e0c79b';
+  roundRect(ctx, -len / 2 + 8, -36, len - 16, 72, 14);
+  ctx.fill();
+  // Plank seams across the deck.
+  ctx.strokeStyle = 'rgba(110,82,48,0.5)';
+  ctx.lineWidth = 3;
+  for (let px = -len / 2 + 24; px < len / 2 - 10; px += 34) {
+    ctx.beginPath(); ctx.moveTo(px, -36); ctx.lineTo(px, 36); ctx.stroke();
+  }
+  // Stone parapets with posts and lamps.
+  for (const side of [-1, 1]) {
+    ctx.fillStyle = '#a89880';
+    roundRect(ctx, -len / 2, side * 46 - 9, len, 18, 8);
+    ctx.fill();
+    ctx.fillStyle = '#bfb096';
+    roundRect(ctx, -len / 2, side * 46 - 12, len, 9, 5);
+    ctx.fill();
+    for (let px = -len / 2 + 18; px < len / 2; px += 62) {
+      ctx.fillStyle = '#8d7d64';
+      ctx.fillRect(px - 6, side * 46 - 14, 12, 22);
+    }
+  }
+  for (const px of [-len / 2 + 26, len / 2 - 26]) {
+    ctx.fillStyle = '#4c3a26';
+    ctx.fillRect(px - 3, -64, 6, 26);
+    ctx.fillStyle = '#ffd98a';
+    ellipse(ctx, px, -70, 9, 11, 0);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(255,217,138,0.30)';
+    ellipse(ctx, px, -70, 24, 24, 0);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+// Grass tufts, flowers and pebbles in view.
+function drawGroundDetail() {
+  ctx.lineWidth = 2.4;
+  for (const g of tufts) {
+    if (!visible(g.x, g.y, 24)) continue;
+    ctx.strokeStyle = g.tone < 0.5 ? 'rgba(52,110,52,0.55)'
+                                   : 'rgba(150,190,90,0.6)';
+    const s = g.s;
+    ctx.beginPath();
+    ctx.moveTo(g.x - 5 * s, g.y);
+    ctx.lineTo(g.x - 7 * s, g.y - 11 * s);
+    ctx.moveTo(g.x, g.y);
+    ctx.lineTo(g.x + 1 * s, g.y - 14 * s);
+    ctx.moveTo(g.x + 5 * s, g.y);
+    ctx.lineTo(g.x + 8 * s, g.y - 10 * s);
+    ctx.stroke();
+  }
+  for (const f of flowers) {
+    if (!visible(f.x, f.y, 24)) continue;
+    ctx.fillStyle = f.c;
+    for (let p = 0; p < 5; p++) {
+      const a = (p / 5) * TAU;
+      ellipse(ctx, f.x + Math.cos(a) * 4 * f.s,
+              f.y + Math.sin(a) * 4 * f.s, 3.4 * f.s, 3.4 * f.s, 0);
+      ctx.fill();
+    }
+    ctx.fillStyle = '#fff3c4';
+    ellipse(ctx, f.x, f.y, 2.6 * f.s, 2.6 * f.s, 0);
+    ctx.fill();
+  }
+}
+
+/* ---------------- 5. Entity painting ---------------- */
+// One tree, four species: pine, oak, birch, apple.
+function drawTree(tr, t) {
+  const sway = Math.sin(t * 0.9 + tr.phase) * 2.2;
+  const s = tr.s;
+  shadowEllipse(tr.x, tr.y, 34 * s, 12 * s, 0.20);
+  if (tr.kind === 'pine') {
+    ctx.fillStyle = '#6b4a2f';
+    ctx.fillRect(tr.x - 5 * s, tr.y - 26 * s, 10 * s, 28 * s);
+    const greens = ['#2c5f43', '#35704e', '#3f8259'];
+    for (let i = 0; i < 3; i++) {
+      const w = (52 - i * 13) * s;
+      const topY = tr.y - (58 + i * 40) * s;
+      const botY = tr.y - (16 + i * 38) * s;
+      ctx.fillStyle = greens[i];
+      ctx.beginPath();
+      ctx.moveTo(tr.x + sway * (i + 1) * 0.6, topY);
+      ctx.lineTo(tr.x - w / 2, botY);
+      ctx.quadraticCurveTo(tr.x, botY + 12 * s, tr.x + w / 2, botY);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.fillStyle = 'rgba(255,255,220,0.20)';
+    ctx.beginPath();
+    ctx.moveTo(tr.x + sway, tr.y - 138 * s);
+    ctx.lineTo(tr.x - 14 * s, tr.y - 92 * s);
+    ctx.lineTo(tr.x + 4 * s, tr.y - 92 * s);
+    ctx.closePath();
+    ctx.fill();
+    return;
+  }
+  // Round-canopy trees share a trunk and clustered crown.
+  ctx.strokeStyle = tr.kind === 'birch' ? '#e8e2d4' : '#6b4a2f';
+  ctx.lineWidth = 11 * s;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(tr.x, tr.y);
+  ctx.quadraticCurveTo(tr.x + 4 * s, tr.y - 34 * s,
+                       tr.x + sway * 0.4, tr.y - 58 * s);
+  ctx.stroke();
+  if (tr.kind === 'birch') {
+    ctx.strokeStyle = 'rgba(60,55,50,0.7)';
+    ctx.lineWidth = 2.4 * s;
+    for (let i = 0; i < 4; i++) {
+      const by = tr.y - (12 + i * 13) * s;
+      ctx.beginPath();
+      ctx.moveTo(tr.x - 5 * s, by);
+      ctx.lineTo(tr.x + 5 * s, by - 3 * s);
+      ctx.stroke();
+    }
+  }
+  const crown = tr.kind === 'apple'
+    ? ['#4d8a46', '#5da354', '#71b964']
+    : tr.kind === 'birch'
+      ? ['#7fae56', '#92c168', '#a8d17e']
+      : ['#3e7a44', '#4c8f50', '#63a75e'];
+  const blobs = [[0, -92, 46], [-36, -70, 34], [36, -72, 36],
+                 [-18, -112, 34], [20, -114, 32], [0, -66, 38]];
+  for (let i = 0; i < blobs.length; i++) {
+    const [bx, by, br] = blobs[i];
+    ctx.fillStyle = crown[i % 3];
+    ellipse(ctx, tr.x + (bx + sway) * s, tr.y + by * s,
+            br * s, br * 0.84 * s, 0);
+    ctx.fill();
+  }
+  ctx.fillStyle = 'rgba(255,255,220,0.16)';
+  ellipse(ctx, tr.x + (sway - 14) * s, tr.y - 108 * s, 30 * s, 20 * s, -0.4);
+  ctx.fill();
+  if (tr.kind === 'apple') {
+    ctx.fillStyle = '#d64541';
+    for (let i = 0; i < 9; i++) {
+      const a = i * 2.4 + tr.phase;
+      ellipse(ctx, tr.x + Math.cos(a) * 38 * s + sway * s,
+              tr.y - 88 * s + Math.sin(a) * 30 * s, 4.6 * s, 4.6 * s, 0);
+      ctx.fill();
+    }
+  }
+}
+function drawBush(b) {
+  shadowEllipse(b.x, b.y, 26 * b.s, 9 * b.s, 0.16);
+  const greens = ['#477f4b', '#57955a', '#6cab68'];
+  for (let i = 0; i < 4; i++) {
+    ctx.fillStyle = greens[i % 3];
+    ellipse(ctx, b.x + (i - 1.5) * 15 * b.s,
+            b.y - (12 + (i % 2) * 9) * b.s, 20 * b.s, 15 * b.s, 0);
+    ctx.fill();
+  }
+  ctx.fillStyle = 'rgba(255,220,235,0.85)';
+  for (let i = 0; i < 5; i++) {
+    ellipse(ctx, b.x + Math.sin(i * 2.7 + b.x) * 24 * b.s,
+            b.y - 16 * b.s + Math.cos(i * 3.1) * 8 * b.s, 3, 3, 0);
+    ctx.fill();
+  }
+}
+function drawRock(r) {
+  shadowEllipse(r.x, r.y, 24 * r.s, 8 * r.s, 0.18);
+  ctx.save();
+  ctx.translate(r.x, r.y);
+  ctx.rotate(r.rot);
+  ctx.fillStyle = '#9aa0a0';
+  ctx.beginPath();
+  ctx.moveTo(-22 * r.s, 4 * r.s);
+  ctx.lineTo(-12 * r.s, -16 * r.s);
+  ctx.lineTo(6 * r.s, -22 * r.s);
+  ctx.lineTo(22 * r.s, -6 * r.s);
+  ctx.lineTo(18 * r.s, 6 * r.s);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = '#b8bdbc';
+  ctx.beginPath();
+  ctx.moveTo(-12 * r.s, -16 * r.s);
+  ctx.lineTo(6 * r.s, -22 * r.s);
+  ctx.lineTo(10 * r.s, -4 * r.s);
+  ctx.lineTo(-4 * r.s, 0);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(80,88,88,0.5)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(-4 * r.s, 0); ctx.lineTo(10 * r.s, -4 * r.s);
+  ctx.stroke();
+  ctx.restore();
+}
+// A cottage: plaster walls, tiled roof, lit windows, smoking chimney.
+function drawHouse(h, t) {
+  const [x, y, w, wall, roof] = h;
+  const wallH = w * 0.52, roofH = w * 0.46;
+  // Long soft shadow to the south-east.
+  ctx.fillStyle = 'rgba(38,52,34,0.20)';
+  ctx.beginPath();
+  ctx.moveTo(x - w / 2, y);
+  ctx.lineTo(x + w / 2, y);
+  ctx.lineTo(x + w / 2 + 46, y + 30);
+  ctx.lineTo(x - w / 2 + 40, y + 30);
+  ctx.closePath();
+  ctx.fill();
+  // Walls with timber framing.
+  ctx.fillStyle = wall;
+  ctx.fillRect(x - w / 2, y - wallH, w, wallH);
+  ctx.strokeStyle = 'rgba(107,74,47,0.55)';
+  ctx.lineWidth = 4;
+  ctx.strokeRect(x - w / 2, y - wallH, w, wallH);
+  ctx.lineWidth = 3;
+  for (const fx of [-w / 6, w / 6]) {
+    ctx.beginPath();
+    ctx.moveTo(x + fx, y - wallH);
+    ctx.lineTo(x + fx, y);
+    ctx.stroke();
+  }
+  ctx.beginPath();
+  ctx.moveTo(x - w / 2, y - wallH * 0.45);
+  ctx.lineTo(x + w / 2, y - wallH * 0.45);
+  ctx.stroke();
+  // Stone footing.
+  ctx.fillStyle = '#a39a8a';
+  ctx.fillRect(x - w / 2, y - 10, w, 10);
+  // Roof: two slopes, ridge, shingle rows.
+  ctx.fillStyle = roof;
+  ctx.beginPath();
+  ctx.moveTo(x - w / 2 - 14, y - wallH + 4);
+  ctx.lineTo(x, y - wallH - roofH);
+  ctx.lineTo(x + w / 2 + 14, y - wallH + 4);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,0.13)';
+  ctx.beginPath();
+  ctx.moveTo(x - w / 2 - 14, y - wallH + 4);
+  ctx.lineTo(x, y - wallH - roofH);
+  ctx.lineTo(x, y - wallH + 4);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(60,32,22,0.35)';
+  ctx.lineWidth = 2.4;
+  for (let i = 1; i <= 3; i++) {
+    const f = i / 4;
+    ctx.beginPath();
+    ctx.moveTo(lerp(x - w / 2 - 14, x, f), lerp(y - wallH + 4, y - wallH - roofH, f));
+    ctx.lineTo(lerp(x + w / 2 + 14, x, f), lerp(y - wallH + 4, y - wallH - roofH, f));
+    ctx.stroke();
+  }
+  ctx.strokeStyle = 'rgba(60,32,22,0.6)';
+  ctx.lineWidth = 5;
+  ctx.beginPath();
+  ctx.moveTo(x - 8, y - wallH - roofH);
+  ctx.lineTo(x + 8, y - wallH - roofH);
+  ctx.stroke();
+  // Chimney with drifting smoke puffs.
+  const chX = x + w * 0.27, chY = y - wallH - roofH * 0.62;
+  ctx.fillStyle = '#9c8d7c';
+  ctx.fillRect(chX - 9, chY - 34, 18, 38);
+  ctx.fillStyle = '#7e7160';
+  ctx.fillRect(chX - 12, chY - 40, 24, 9);
+  for (let i = 0; i < 4; i++) {
+    const age = ((t * 0.24 + i * 0.25 + (x % 97) / 97) % 1);
+    ctx.fillStyle = 'rgba(245,245,240,' + (0.42 * (1 - age)) + ')';
+    ellipse(ctx, chX + age * 44 + Math.sin(t + i) * 3,
+            chY - 48 - age * 58, 8 + age * 17, 7 + age * 13, 0);
+    ctx.fill();
+  }
+  // Door, step and a wreath.
+  ctx.fillStyle = '#6b4a2f';
+  roundRect(ctx, x - 13, y - 46, 26, 46, 9);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(40,26,16,0.6)';
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(x, y - 44); ctx.lineTo(x, y - 3); ctx.stroke();
+  ctx.fillStyle = '#d9b45c';
+  ellipse(ctx, x + 7, y - 23, 3, 3, 0); ctx.fill();
+  ctx.strokeStyle = '#4d8a46';
+  ctx.lineWidth = 4;
+  ellipse(ctx, x, y - 34, 7, 7, 0); ctx.stroke();
+  ctx.fillStyle = '#b8ab94';
+  ctx.fillRect(x - 18, y - 3, 36, 6);
+  // Windows with warm glass and flower boxes.
+  for (const wx of [x - w * 0.32, x + w * 0.32]) {
+    ctx.fillStyle = '#5d4630';
+    ctx.fillRect(wx - 14, y - wallH + 16, 28, 30);
+    ctx.fillStyle = '#ffd98a';
+    ctx.fillRect(wx - 11, y - wallH + 19, 22, 24);
+    ctx.fillStyle = 'rgba(255,255,255,0.55)';
+    ctx.beginPath();
+    ctx.moveTo(wx - 11, y - wallH + 43);
+    ctx.lineTo(wx + 2, y - wallH + 19);
+    ctx.lineTo(wx + 9, y - wallH + 19);
+    ctx.lineTo(wx - 4, y - wallH + 43);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = '#5d4630';
+    ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    ctx.moveTo(wx, y - wallH + 19); ctx.lineTo(wx, y - wallH + 43);
+    ctx.moveTo(wx - 11, y - wallH + 31); ctx.lineTo(wx + 11, y - wallH + 31);
+    ctx.stroke();
+    ctx.fillStyle = '#8a5a3b';
+    ctx.fillRect(wx - 15, y - wallH + 46, 30, 8);
+    for (let i = 0; i < 5; i++) {
+      ctx.fillStyle = FLOWER_COLOURS[i % FLOWER_COLOURS.length];
+      ellipse(ctx, wx - 11 + i * 5.5, y - wallH + 45, 3.4, 3.4, 0);
+      ctx.fill();
+    }
+  }
+}
+// Market stall with striped awning and goods.
+function drawStall(st, t) {
+  const [x, y, colour] = st;
+  shadowEllipse(x, y + 16, 52, 14, 0.22);
+  ctx.fillStyle = '#8a5a3b';
+  ctx.fillRect(x - 46, y - 6, 92, 24);
+  ctx.fillStyle = '#a4714a';
+  ctx.fillRect(x - 46, y - 12, 92, 10);
+  // Crates of produce on the counter.
+  const goods = ['#e8833a', '#c94f42', '#8fae4e', '#f2c14e'];
+  for (let c = 0; c < 4; c++) {
+    const gx = x - 36 + c * 24;
+    ctx.fillStyle = '#6b4a2f';
+    ctx.fillRect(gx - 10, y - 24, 20, 13);
+    ctx.fillStyle = goods[c];
+    for (let i = 0; i < 5; i++) {
+      ellipse(ctx, gx - 6 + (i % 3) * 6, y - 26 - Math.floor(i / 3) * 6,
+              4.4, 4.4, 0);
+      ctx.fill();
+    }
+  }
+  // Posts and striped awning, gently billowing.
+  ctx.strokeStyle = '#6b4a2f';
+  ctx.lineWidth = 5;
+  for (const px of [-46, 46]) {
+    ctx.beginPath(); ctx.moveTo(x + px, y + 16); ctx.lineTo(x + px, y - 62); ctx.stroke();
+  }
+  const billow = Math.sin(t * 2.1 + x) * 2.5;
+  for (let i = 0; i < 6; i++) {
+    ctx.fillStyle = i % 2 ? '#f6f0e0' : colour;
+    ctx.beginPath();
+    const x0 = x - 56 + i * 18.7;
+    ctx.moveTo(x0, y - 58 + billow);
+    ctx.lineTo(x0 + 18.7, y - 58 + billow);
+    ctx.lineTo(x0 + 14, y - 92);
+    ctx.lineTo(x0 + 4, y - 92);
+    ctx.closePath();
+    ctx.fill();
+    // Scalloped valance.
+    ellipse(ctx, x0 + 9.3, y - 56 + billow, 9.3, 6, 0);
+    ctx.fill();
+  }
+  ctx.fillStyle = colour;
+  ellipse(ctx, x, y - 96, 5, 5, 0);
+  ctx.fill();
+  // Barrels beside the stall.
+  drawBarrel(x + 62, y + 14);
+  drawBarrel(x - 64, y + 18);
+}
+function drawBarrel(x, y) {
+  shadowEllipse(x, y + 4, 15, 5, 0.2);
+  ctx.fillStyle = '#9a7350';
+  ctx.beginPath();
+  ctx.moveTo(x - 12, y - 24);
+  ctx.quadraticCurveTo(x - 16, y - 10, x - 11, y + 4);
+  ctx.lineTo(x + 11, y + 4);
+  ctx.quadraticCurveTo(x + 16, y - 10, x + 12, y - 24);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = '#b58a5e';
+  ellipse(ctx, x, y - 24, 12, 4.5, 0);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(70,48,28,0.65)';
+  ctx.lineWidth = 2.6;
+  for (const by of [-18, -4]) {
+    ctx.beginPath();
+    ctx.moveTo(x - 14, y + by);
+    ctx.quadraticCurveTo(x, y + by + 4, x + 14, y + by);
+    ctx.stroke();
+  }
+}
+function drawCrate(x, y, s) {
+  shadowEllipse(x, y + 4, 18 * s, 6 * s, 0.2);
+  ctx.fillStyle = '#b58a5e';
+  ctx.fillRect(x - 16 * s, y - 26 * s, 32 * s, 30 * s);
+  ctx.strokeStyle = 'rgba(90,62,34,0.7)';
+  ctx.lineWidth = 3;
+  ctx.strokeRect(x - 16 * s, y - 26 * s, 32 * s, 30 * s);
+  ctx.beginPath();
+  ctx.moveTo(x - 16 * s, y - 26 * s); ctx.lineTo(x + 16 * s, y + 4 * s);
+  ctx.moveTo(x + 16 * s, y - 26 * s); ctx.lineTo(x - 16 * s, y + 4 * s);
+  ctx.stroke();
+}
+// The windmill on its knoll, sails turning.
+function drawWindmill(t) {
+  const x = 2380, y = 1085;
+  if (!visible(x, y, 420)) return;
+  shadowEllipse(x, y + 8, 86, 22, 0.22);
+  // Tapered stone tower.
+  ctx.fillStyle = '#e9dcc0';
+  ctx.beginPath();
+  ctx.moveTo(x - 52, y);
+  ctx.lineTo(x - 34, y - 190);
+  ctx.lineTo(x + 34, y - 190);
+  ctx.lineTo(x + 52, y);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = 'rgba(160,140,105,0.35)';
+  ctx.beginPath();
+  ctx.moveTo(x + 8, y);
+  ctx.lineTo(x + 6, y - 190);
+  ctx.lineTo(x + 34, y - 190);
+  ctx.lineTo(x + 52, y);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(140,118,84,0.4)';
+  ctx.lineWidth = 2.4;
+  for (let i = 1; i < 6; i++) {
+    const fy = y - i * 32;
+    const hw = lerp(52, 34, i / 6);
+    ctx.beginPath(); ctx.moveTo(x - hw, fy); ctx.lineTo(x + hw, fy); ctx.stroke();
+  }
+  // Thatched cap.
+  ctx.fillStyle = '#8a6a42';
+  ctx.beginPath();
+  ctx.moveTo(x - 48, y - 186);
+  ctx.quadraticCurveTo(x, y - 268, x + 48, y - 186);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(80,58,30,0.5)';
+  ctx.lineWidth = 2.4;
+  for (let i = -3; i <= 3; i++) {
+    ctx.beginPath();
+    ctx.moveTo(x + i * 13, y - 190);
+    ctx.quadraticCurveTo(x + i * 8, y - 228, x, y - 258);
+    ctx.stroke();
+  }
+  // Door and windows up the tower.
+  ctx.fillStyle = '#6b4a2f';
+  roundRect(ctx, x - 14, y - 50, 28, 50, 12);
+  ctx.fill();
+  for (const wy of [y - 96, y - 150]) {
+    ctx.fillStyle = '#5d4630';
+    ctx.fillRect(x - 11, wy - 14, 22, 28);
+    ctx.fillStyle = '#ffd98a';
+    ctx.fillRect(x - 8, wy - 11, 16, 22);
+  }
+  // Four lattice sails.
+  const hubX = x, hubY = y - 216;
+  const baseAng = t * 0.55 + 0.6;
+  for (let i = 0; i < 4; i++) {
+    const a = baseAng + i * Math.PI / 2;
+    const tipX = hubX + Math.cos(a) * 138;
+    const tipY = hubY + Math.sin(a) * 138;
+    const px = Math.cos(a + Math.PI / 2), py = Math.sin(a + Math.PI / 2);
+    ctx.strokeStyle = '#6b4a2f';
+    ctx.lineWidth = 7;
+    ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(hubX, hubY); ctx.lineTo(tipX, tipY); ctx.stroke();
+    // Canvas panel on one side of the spar.
+    ctx.fillStyle = 'rgba(246,240,224,0.92)';
+    ctx.beginPath();
+    ctx.moveTo(hubX + Math.cos(a) * 34, hubY + Math.sin(a) * 34);
+    ctx.lineTo(tipX, tipY);
+    ctx.lineTo(tipX + px * 40, tipY + py * 40);
+    ctx.lineTo(hubX + Math.cos(a) * 34 + px * 40,
+               hubY + Math.sin(a) * 34 + py * 40);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(140,118,84,0.65)';
+    ctx.lineWidth = 2;
+    for (let k = 1; k <= 3; k++) {
+      const f = 0.3 + k * 0.2;
+      const sx = lerp(hubX, tipX, f), sy = lerp(hubY, tipY, f);
+      ctx.beginPath();
+      ctx.moveTo(sx, sy);
+      ctx.lineTo(sx + px * 40, sy + py * 40);
+      ctx.stroke();
+    }
+  }
+  ctx.fillStyle = '#4c3a26';
+  ellipse(ctx, hubX, hubY, 13, 13, 0);
+  ctx.fill();
+  ctx.fillStyle = '#d9b45c';
+  ellipse(ctx, hubX, hubY, 6, 6, 0);
+  ctx.fill();
+  // Grain sacks and a cart track at the base.
+  drawCrate(x - 78, y + 6, 1);
+  drawBarrel(x + 76, y + 8);
+  ctx.fillStyle = '#e4d3ac';
+  for (const [sx, sy] of [[-58, 14], [-38, 20], [56, 18]]) {
+    ellipse(ctx, x + sx, y + sy, 17, 12, 0);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(140,118,84,0.6)';
+    ctx.lineWidth = 2;
+    ellipse(ctx, x + sx, y + sy, 17, 12, 0);
+    ctx.stroke();
+  }
+}
+// The lighthouse: striped tower, rotating beam, keeper's cottage.
+function drawLighthouse(t, golden) {
+  const x = 655, y = 2290;
+  if (!visible(x, y, 560)) return;
+  // Rocky point and keeper's cottage behind the tower.
+  ctx.fillStyle = '#a8a294';
+  ellipse(ctx, x + 30, y + 26, 190, 62, 0.1);
+  ctx.fill();
+  ctx.fillStyle = '#98917f';
+  ellipse(ctx, x - 40, y + 44, 130, 44, -0.1);
+  ctx.fill();
+  drawHouse([x + 168, y + 42, 118, '#f6e8cb', '#2e4a66'], t);
+  shadowEllipse(x, y + 10, 62, 17, 0.24);
+  // Tapered tower in red and white bands.
+  const bands = 5, towerH = 300;
+  for (let i = 0; i < bands; i++) {
+    const f0 = i / bands, f1 = (i + 1) / bands;
+    const w0 = lerp(46, 30, f0), w1 = lerp(46, 30, f1);
+    ctx.fillStyle = i % 2 ? '#f6f0e0' : '#c94f42';
+    ctx.beginPath();
+    ctx.moveTo(x - w0, y - towerH * f0);
+    ctx.lineTo(x - w1, y - towerH * f1);
+    ctx.lineTo(x + w1, y - towerH * f1);
+    ctx.lineTo(x + w0, y - towerH * f0);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = 'rgba(90,40,30,0.16)';
+    ctx.beginPath();
+    ctx.moveTo(x + w0 * 0.25, y - towerH * f0);
+    ctx.lineTo(x + w1 * 0.25, y - towerH * f1);
+    ctx.lineTo(x + w1, y - towerH * f1);
+    ctx.lineTo(x + w0, y - towerH * f0);
+    ctx.closePath();
+    ctx.fill();
+  }
+  // Windows spiralling up, door at the base.
+  for (let i = 0; i < 3; i++) {
+    const wy = y - 92 - i * 78;
+    ctx.fillStyle = '#2e3a44';
+    roundRect(ctx, x - 9 + (i % 2) * 14 - 7, wy - 15, 18, 30, 8);
+    ctx.fill();
+    ctx.fillStyle = '#ffd98a';
+    roundRect(ctx, x - 6 + (i % 2) * 14 - 7, wy - 12, 12, 24, 6);
+    ctx.fill();
+  }
+  ctx.fillStyle = '#2e4a66';
+  roundRect(ctx, x - 15, y - 54, 30, 54, 13);
+  ctx.fill();
+  // Gallery, lamp room and cap.
+  ctx.fillStyle = '#33414e';
+  ctx.fillRect(x - 46, y - towerH - 12, 92, 14);
+  ctx.strokeStyle = '#33414e';
+  ctx.lineWidth = 3;
+  for (let i = -4; i <= 4; i++) {
+    ctx.beginPath();
+    ctx.moveTo(x + i * 11, y - towerH - 12);
+    ctx.lineTo(x + i * 11, y - towerH - 34);
+    ctx.stroke();
+  }
+  ctx.beginPath();
+  ctx.moveTo(x - 46, y - towerH - 34);
+  ctx.lineTo(x + 46, y - towerH - 34);
+  ctx.stroke();
+  const lampY = y - towerH - 58;
+  const glow = golden ? 1 : 0.55;
+  const beamAng = Math.sin(t * 0.35) * 0.5 + Math.PI;
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  const beam = ctx.createLinearGradient(x, lampY,
+    x + Math.cos(beamAng) * 560, lampY + Math.sin(beamAng) * 560);
+  beam.addColorStop(0, 'rgba(255,230,160,' + (0.5 * glow) + ')');
+  beam.addColorStop(1, 'rgba(255,230,160,0)');
+  ctx.fillStyle = beam;
+  ctx.beginPath();
+  ctx.moveTo(x, lampY);
+  ctx.lineTo(x + Math.cos(beamAng - 0.13) * 560,
+             lampY + Math.sin(beamAng - 0.13) * 560);
+  ctx.lineTo(x + Math.cos(beamAng + 0.13) * 560,
+             lampY + Math.sin(beamAng + 0.13) * 560);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+  ctx.fillStyle = '#ffe9a8';
+  ctx.fillRect(x - 24, lampY - 24, 48, 48);
+  ctx.strokeStyle = '#33414e';
+  ctx.lineWidth = 4;
+  ctx.strokeRect(x - 24, lampY - 24, 48, 48);
+  ctx.beginPath();
+  ctx.moveTo(x, lampY - 24); ctx.lineTo(x, lampY + 24);
+  ctx.moveTo(x - 24, lampY); ctx.lineTo(x + 24, lampY);
+  ctx.stroke();
+  ctx.fillStyle = 'rgba(255,233,168,' + (0.35 * glow) + ')';
+  ellipse(ctx, x, lampY, 62, 62, 0);
+  ctx.fill();
+  ctx.fillStyle = '#c94f42';
+  ctx.beginPath();
+  ctx.moveTo(x - 36, lampY - 24);
+  ctx.lineTo(x, lampY - 66);
+  ctx.lineTo(x + 36, lampY - 24);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = '#33414e';
+  ellipse(ctx, x, lampY - 70, 6, 6, 0);
+  ctx.fill();
+  // Crates, barrels and a rowing boat on the point.
+  drawCrate(x + 74, y + 26, 1);
+  drawBarrel(x + 104, y + 34);
+  drawBarrel(x - 70, y + 30);
+}
+// Castle Aurel: keep, turrets, curtain wall, banners.
+function drawCastle(t) {
+  const x = 2120, y = 455;
+  if (!visible(x, y, 560)) return;
+  shadowEllipse(x, y + 14, 190, 40, 0.22);
+  // Curtain wall with battlements and a gate.
+  ctx.fillStyle = '#b9b2a2';
+  ctx.fillRect(x - 180, y - 74, 360, 78);
+  ctx.fillStyle = '#a49b88';
+  ctx.fillRect(x - 180, y - 16, 360, 20);
+  ctx.fillStyle = '#c6bfae';
+  for (let bx = x - 180; bx < x + 180; bx += 36) {
+    ctx.fillRect(bx + 3, y - 96, 22, 24);
+  }
+  ctx.strokeStyle = 'rgba(110,102,86,0.45)';
+  ctx.lineWidth = 2;
+  for (let i = 0; i < 26; i++) {
+    const bx = x - 168 + (i * 67) % 336;
+    const by = y - 62 + (i * 29) % 52;
+    ctx.strokeRect(bx, by, 30, 13);
+  }
+  ctx.fillStyle = '#4c3a26';
+  ctx.beginPath();
+  ctx.moveTo(x - 34, y + 4);
+  ctx.lineTo(x - 34, y - 44);
+  ctx.quadraticCurveTo(x, y - 72, x + 34, y - 44);
+  ctx.lineTo(x + 34, y + 4);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(220,200,160,0.5)';
+  ctx.lineWidth = 3;
+  for (const gx of [-17, 0, 17]) {
+    ctx.beginPath(); ctx.moveTo(x + gx, y - 52); ctx.lineTo(x + gx, y + 2); ctx.stroke();
+  }
+  // Corner turrets with conical roofs.
+  for (const side of [-1, 1]) {
+    const tx = x + side * 178;
+    ctx.fillStyle = '#c2baa8';
+    ctx.fillRect(tx - 34, y - 168, 68, 172);
+    ctx.fillStyle = 'rgba(110,102,86,0.35)';
+    ctx.fillRect(tx + 8, y - 168, 26, 172);
+    ctx.fillStyle = '#5d7a9e';
+    ctx.beginPath();
+    ctx.moveTo(tx - 46, y - 164);
+    ctx.lineTo(tx, y - 248);
+    ctx.lineTo(tx + 46, y - 164);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#ffd98a';
+    roundRect(ctx, tx - 8, y - 128, 16, 26, 7);
+    ctx.fill();
+    drawBanner(tx, y - 248, t + side, '#8c2f39');
+  }
+  // The great keep behind the wall.
+  ctx.fillStyle = '#cdc5b2';
+  ctx.fillRect(x - 92, y - 268, 184, 206);
+  ctx.fillStyle = 'rgba(110,102,86,0.32)';
+  ctx.fillRect(x + 30, y - 268, 62, 206);
+  ctx.fillStyle = '#d8d1bf';
+  for (let bx = x - 92; bx < x + 92; bx += 34) {
+    ctx.fillRect(bx + 3, y - 292, 21, 26);
+  }
+  ctx.strokeStyle = 'rgba(110,102,86,0.4)';
+  ctx.lineWidth = 2;
+  for (let i = 0; i < 20; i++) {
+    const bx = x - 82 + (i * 53) % 156;
+    const by = y - 248 + (i * 37) % 160;
+    ctx.strokeRect(bx, by, 28, 12);
+  }
+  for (const [wx, wy] of [[-52, -216], [0, -236], [52, -216],
+                          [-36, -150], [36, -150], [0, -112]]) {
+    ctx.fillStyle = '#3a4652';
+    roundRect(ctx, x + wx - 10, y + wy - 16, 20, 32, 9);
+    ctx.fill();
+    ctx.fillStyle = '#ffd98a';
+    roundRect(ctx, x + wx - 7, y + wy - 13, 14, 26, 7);
+    ctx.fill();
+  }
+  // Heraldic shield over the gate and the great banner.
+  ctx.fillStyle = '#8c2f39';
+  ctx.beginPath();
+  ctx.moveTo(x - 20, y - 128);
+  ctx.lineTo(x + 20, y - 128);
+  ctx.lineTo(x + 20, y - 96);
+  ctx.quadraticCurveTo(x, y - 78, x - 20, y - 96);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = '#f2c14e';
+  ellipse(ctx, x, y - 108, 9, 9, 0);
+  ctx.fill();
+  drawBanner(x, y - 292, t, '#c94f42');
+}
+// A waving pennant on a pole.
+function drawBanner(x, y, t, colour) {
+  ctx.strokeStyle = '#4c3a26';
+  ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.moveTo(x, y + 6); ctx.lineTo(x, y - 44); ctx.stroke();
+  const wave = Math.sin(t * 3.2 + x) * 5;
+  ctx.fillStyle = colour;
+  ctx.beginPath();
+  ctx.moveTo(x, y - 44);
+  ctx.quadraticCurveTo(x + 26, y - 40 + wave, x + 52, y - 34 + wave * 1.6);
+  ctx.quadraticCurveTo(x + 26, y - 26 + wave, x, y - 24);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = '#f2c14e';
+  ellipse(ctx, x + 15, y - 34 + wave * 0.4, 5, 5, 0);
+  ctx.fill();
+}
+// Pine shrine: stone lanterns and a little roofed altar.
+function drawShrine(t) {
+  const x = 1500, y = 965;
+  if (!visible(x, y, 300)) return;
+  shadowEllipse(x, y + 8, 74, 18, 0.2);
+  ctx.fillStyle = '#b8ab94';
+  ellipse(ctx, x, y + 10, 84, 30, 0);
+  ctx.fill();
+  for (const side of [-1, 1]) {
+    const lx = x + side * 62;
+    ctx.fillStyle = '#9c9484';
+    ctx.fillRect(lx - 7, y - 44, 14, 46);
+    ctx.fillStyle = '#ffd98a';
+    ctx.fillRect(lx - 11, y - 66, 22, 24);
+    ctx.fillStyle = '#7e7666';
+    ctx.beginPath();
+    ctx.moveTo(lx - 18, y - 66);
+    ctx.lineTo(lx, y - 84);
+    ctx.lineTo(lx + 18, y - 66);
+    ctx.closePath();
+    ctx.fill();
+  }
+  ctx.fillStyle = '#8a5a3b';
+  ctx.fillRect(x - 34, y - 40, 68, 42);
+  ctx.fillStyle = '#5d7a5e';
+  ctx.beginPath();
+  ctx.moveTo(x - 52, y - 40);
+  ctx.quadraticCurveTo(x, y - 88, x + 52, y - 40);
+  ctx.quadraticCurveTo(x, y - 56, x - 52, y - 40);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = '#f6f0e0';
+  ctx.fillRect(x - 16, y - 34, 32, 26);
+  ctx.fillStyle = '#c94f42';
+  ellipse(ctx, x, y - 21, 7, 7, 0);
+  ctx.fill();
+}
+// Fences: posts and two rails following each run.
+function drawFences() {
+  ctx.strokeStyle = '#8a6a48';
+  ctx.lineCap = 'round';
+  for (const f of FENCES) {
+    const [x1, y1, x2, y2] = f;
+    if (!visible((x1 + x2) / 2, (y1 + y2) / 2, 340)) continue;
+    ctx.lineWidth = 4;
+    for (const lift of [16, 30]) {
+      ctx.beginPath();
+      ctx.moveTo(x1, y1 - lift);
+      ctx.lineTo(x2, y2 - lift);
+      ctx.stroke();
+    }
+    const len = dist(x1, y1, x2, y2);
+    const posts = Math.max(2, Math.floor(len / 52));
+    ctx.fillStyle = '#75572f';
+    for (let i = 0; i <= posts; i++) {
+      const px = lerp(x1, x2, i / posts);
+      const py = lerp(y1, y2, i / posts);
+      ctx.fillRect(px - 4, py - 40, 8, 42);
+      ellipse(ctx, px, py - 41, 6, 4, 0);
+      ctx.fill();
+    }
+  }
+}
+// Sheep and deer, grazing with bobbing heads.
+function drawAnimal(a, t) {
+  const w = wander(t * 0.55, a.phase, 46);
+  const x = a.x + w.x, y = a.y + w.y;
+  const face = Math.cos(t * 0.115 + a.phase) >= 0 ? 1 : -1;
+  const graze = (Math.sin(t * 0.7 + a.phase * 3) + 1) / 2;
+  const s = a.s;
+  shadowEllipse(x, y + 4, 30 * s, 9 * s, 0.18);
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(face * s, s);
+  ctx.strokeStyle = a.kind === 'sheep' ? '#8d8578' : '#8a6844';
+  ctx.lineWidth = 5;
+  ctx.lineCap = 'round';
+  for (const lx of [-16, -7, 12, 20]) {
+    ctx.beginPath(); ctx.moveTo(lx, -14); ctx.lineTo(lx, 2); ctx.stroke();
+  }
+  if (a.kind === 'sheep') {
+    ctx.fillStyle = '#f4efe2';
+    for (let i = 0; i < 8; i++) {
+      ellipse(ctx, -22 + i * 7, -26 + Math.sin(i * 2.2) * 6, 14, 12, 0);
+      ctx.fill();
+    }
+    ctx.fillStyle = '#5d564c';
+    ellipse(ctx, 30, -24 + graze * 14, 10, 8, 0.4);
+    ctx.fill();
+    ellipse(ctx, 24, -32 + graze * 14, 6, 4, -0.5);
+    ctx.fill();
+  } else {
+    ctx.fillStyle = '#b07d4f';
+    ellipse(ctx, 0, -26, 30, 17, 0);
+    ctx.fill();
+    ctx.fillStyle = '#f0e2cc';
+    ellipse(ctx, -4, -18, 20, 9, 0);
+    ctx.fill();
+    for (let i = 0; i < 6; i++) {
+      ellipse(ctx, -18 + i * 8, -32 + Math.sin(i * 3) * 5, 3.4, 3.4, 0);
+      ctx.fill();
+    }
+    ctx.strokeStyle = '#b07d4f';
+    ctx.lineWidth = 9;
+    ctx.beginPath();
+    ctx.moveTo(24, -32);
+    ctx.lineTo(38, -48 + graze * 22);
+    ctx.stroke();
+    ctx.fillStyle = '#b07d4f';
+    ellipse(ctx, 42, -50 + graze * 22, 11, 8, 0.4);
+    ctx.fill();
+    ctx.strokeStyle = '#7a5a36';
+    ctx.lineWidth = 3.4;
+    for (const side of [-1, 1]) {
+      ctx.beginPath();
+      ctx.moveTo(38, -56 + graze * 22);
+      ctx.quadraticCurveTo(34 + side * 4, -74 + graze * 22,
+                           28 + side * 9, -82 + graze * 22);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(34 + side * 4, -70 + graze * 22);
+      ctx.lineTo(26 + side * 10, -74 + graze * 22);
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+}
+// A little sailing boat, bobbing at anchor or under way.
+function drawBoat(b, t) {
+  if (!visible(b.x, b.y, 220)) return;
+  const bob = Math.sin(t * 1.3 + b.x) * 3;
+  const drift = b.lake ? Math.sin(t * 0.11 + b.y) * 26 : 0;
+  ctx.save();
+  ctx.translate(b.x + drift, b.y + bob);
+  ctx.rotate(b.rot + Math.sin(t * 0.9 + b.x) * 0.03);
+  ctx.fillStyle = 'rgba(255,255,255,0.35)';
+  ellipse(ctx, 0, 16, 58, 10, 0);
+  ctx.fill();
+  ctx.fillStyle = b.hull;
+  ctx.beginPath();
+  ctx.moveTo(-52, -4);
+  ctx.quadraticCurveTo(0, 24, 56, -8);
+  ctx.lineTo(42, -16);
+  ctx.lineTo(-40, -14);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,0.18)';
+  ctx.fillRect(-40, -16, 82, 6);
+  ctx.strokeStyle = '#5d4630';
+  ctx.lineWidth = 5;
+  ctx.beginPath(); ctx.moveTo(0, -12); ctx.lineTo(0, -96); ctx.stroke();
+  ctx.fillStyle = b.sail;
+  ctx.beginPath();
+  ctx.moveTo(4, -92);
+  ctx.quadraticCurveTo(44, -58, 6, -20);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = 'rgba(201,79,66,0.85)';
+  ctx.beginPath();
+  ctx.moveTo(-4, -88);
+  ctx.quadraticCurveTo(-34, -60, -5, -24);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+}
+// A villager: coat, hat, swinging arms, name label.
+function drawPerson(x, y, coat, hat, phase, moving, label, t, scale, seated) {
+  const s = scale || 1;
+  const bob = moving ? Math.abs(Math.sin(phase)) * 3.4 : Math.sin(t * 1.8 + x) * 0.8;
+  const swing = moving ? Math.sin(phase) * 9 : 0;
+  shadowEllipse(x, y + 3, 17 * s, 6 * s, 0.22);
+  ctx.save();
+  ctx.translate(x, y - bob);
+  ctx.scale(s, s);
+  // Legs and boots (skipped when seated on the cart bench).
+  if (!seated) {
+  ctx.strokeStyle = '#4c4238';
+  ctx.lineWidth = 7;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(-4, -20); ctx.lineTo(-4 + swing, -2);
+  ctx.moveTo(4, -20); ctx.lineTo(4 - swing, -2);
+  ctx.stroke();
+  ctx.fillStyle = '#3a2e22';
+  ellipse(ctx, -4 + swing + 3, -1, 7, 3.6, 0); ctx.fill();
+  ellipse(ctx, 4 - swing + 3, -1, 7, 3.6, 0); ctx.fill();
+  }
+  // Coat with belt and buttons.
+  ctx.fillStyle = coat;
+  ctx.beginPath();
+  ctx.moveTo(-13, -18);
+  ctx.quadraticCurveTo(-15, -46, -9, -56);
+  ctx.lineTo(9, -56);
+  ctx.quadraticCurveTo(15, -46, 13, -18);
+  ctx.quadraticCurveTo(0, -12, -13, -18);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = 'rgba(0,0,0,0.16)';
+  ctx.fillRect(-12, -30, 24, 6);
+  ctx.fillStyle = '#f2c14e';
+  ellipse(ctx, 0, -27, 3.4, 3.4, 0); ctx.fill();
+  for (const by of [-48, -40]) {
+    ellipse(ctx, 0, by, 2.2, 2.2, 0); ctx.fill();
+  }
+  // Arms.
+  ctx.strokeStyle = coat;
+  ctx.lineWidth = 7.5;
+  ctx.beginPath();
+  ctx.moveTo(-11, -52); ctx.lineTo(-16, -30 + swing * 0.8);
+  ctx.moveTo(11, -52); ctx.lineTo(16, -30 - swing * 0.8);
+  ctx.stroke();
+  ctx.fillStyle = '#eebd93';
+  ellipse(ctx, -16, -28 + swing * 0.8, 4.4, 4.4, 0); ctx.fill();
+  ellipse(ctx, 16, -28 - swing * 0.8, 4.4, 4.4, 0); ctx.fill();
+  // Head, hair, hat.
+  ctx.fillStyle = '#eebd93';
+  ellipse(ctx, 0, -66, 11.5, 12.5, 0);
+  ctx.fill();
+  ctx.fillStyle = '#5d4630';
+  ellipse(ctx, 0, -72, 11.5, 7, 0);
+  ctx.fill();
+  ctx.fillStyle = '#3a2e22';
+  ellipse(ctx, -4, -65, 1.7, 2.2, 0); ctx.fill();
+  ellipse(ctx, 4, -65, 1.7, 2.2, 0); ctx.fill();
+  ctx.strokeStyle = '#a06a4a';
+  ctx.lineWidth = 1.8;
+  ctx.beginPath(); ctx.arc(0, -59, 4, 0.25, Math.PI - 0.25); ctx.stroke();
+  ctx.fillStyle = hat;
+  ellipse(ctx, 0, -76, 17, 5, 0);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.moveTo(-10, -76);
+  ctx.quadraticCurveTo(0, -94, 10, -76);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+  if (label) drawNameLabel(x, y - 102 * s - bob, label);
+}
+function drawNameLabel(x, y, text) {
+  ctx.font = '600 13px Georgia, serif';
+  const w = ctx.measureText(text).width + 18;
+  ctx.fillStyle = 'rgba(30,42,34,0.72)';
+  roundRect(ctx, x - w / 2, y - 11, w, 22, 11);
+  ctx.fill();
+  ctx.fillStyle = '#f6f0e0';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(text, x, y + 1);
+}
+function drawNPC(npc, t) {
+  const w = wander(t, npc.x * 0.01 + npc.y * 0.013, 52);
+  const x = npc.x + w.x, y = npc.y + w.y;
+  npc.px = x; npc.py = y;
+  if (!visible(x, y, 140)) return;
+  const moving = Math.abs(Math.cos(t * 0.21 + npc.x)) > 0.25;
+  drawPerson(x, y, npc.coat, npc.hat, t * 7 + npc.x, moving, npc.name, t, 1);
+}
+
+/* ---------------- 6. The courier and the cart ---------------- */
+// The player: teal coat, wide hat, parcel backpack, red scarf.
+function drawCourier(t) {
+  if (state.driving) return; // drawn seated on the cart instead
+  const x = player.x, y = player.y;
+  const moving = player.moving;
+  const phase = player.walkPhase;
+  const bob = moving ? Math.abs(Math.sin(phase)) * 4 : Math.sin(t * 1.9) * 0.9;
+  const swing = moving ? Math.sin(phase) * 11 : 0;
+  shadowEllipse(x, y + 4, 19, 7, 0.26);
+  ctx.save();
+  ctx.translate(x, y - bob);
+  ctx.scale(player.face, 1);
+  // Legs, boots.
+  ctx.strokeStyle = '#3d4a56';
+  ctx.lineWidth = 8;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(-4, -22); ctx.lineTo(-4 + swing, -2);
+  ctx.moveTo(5, -22); ctx.lineTo(5 - swing, -2);
+  ctx.stroke();
+  ctx.fillStyle = '#4c3520';
+  ellipse(ctx, -4 + swing + 4, -1, 8, 4, 0); ctx.fill();
+  ellipse(ctx, 5 - swing + 4, -1, 8, 4, 0); ctx.fill();
+  // Parcel backpack behind the coat.
+  ctx.fillStyle = '#c9a468';
+  roundRect(ctx, -24, -62, 22, 34, 5);
+  ctx.fill();
+  ctx.strokeStyle = '#8a6a42';
+  ctx.lineWidth = 2.6;
+  roundRect(ctx, -24, -62, 22, 34, 5);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(-24, -45); ctx.lineTo(-2, -45);
+  ctx.moveTo(-13, -62); ctx.lineTo(-13, -28);
+  ctx.stroke();
+  ctx.fillStyle = '#f6f0e0';
+  ctx.fillRect(-20, -58, 12, 9);
+  ctx.strokeStyle = 'rgba(90,70,40,0.7)';
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  ctx.moveTo(-18, -54); ctx.lineTo(-10, -54);
+  ctx.moveTo(-18, -51); ctx.lineTo(-12, -51);
+  ctx.stroke();
+  // Coat, belt, satchel strap.
+  ctx.fillStyle = '#2e7d8c';
+  ctx.beginPath();
+  ctx.moveTo(-14, -18);
+  ctx.quadraticCurveTo(-17, -50, -10, -60);
+  ctx.lineTo(11, -60);
+  ctx.quadraticCurveTo(17, -48, 14, -18);
+  ctx.quadraticCurveTo(0, -11, -14, -18);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,0.14)';
+  ctx.beginPath();
+  ctx.moveTo(-10, -60); ctx.lineTo(0, -60);
+  ctx.lineTo(-2, -16); ctx.lineTo(-13, -18);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = '#8a5a3b';
+  ctx.lineWidth = 5;
+  ctx.beginPath(); ctx.moveTo(-9, -58); ctx.lineTo(12, -30); ctx.stroke();
+  ctx.fillStyle = '#6b4a2f';
+  ctx.fillRect(-14, -30, 28, 7);
+  ctx.fillStyle = '#f2c14e';
+  ctx.fillRect(-4, -30, 8, 7);
+  // Arms swinging opposite the legs.
+  ctx.strokeStyle = '#2e7d8c';
+  ctx.lineWidth = 8.5;
+  ctx.beginPath();
+  ctx.moveTo(-12, -55); ctx.lineTo(-18, -31 + swing * 0.85);
+  ctx.moveTo(12, -55); ctx.lineTo(18, -31 - swing * 0.85);
+  ctx.stroke();
+  ctx.fillStyle = '#eebd93';
+  ellipse(ctx, -18, -29 + swing * 0.85, 4.8, 4.8, 0); ctx.fill();
+  ellipse(ctx, 18, -29 - swing * 0.85, 4.8, 4.8, 0); ctx.fill();
+  // Scarf fluttering behind.
+  const flutter = Math.sin(t * 6 + phase) * 4;
+  ctx.fillStyle = '#c94f42';
+  ctx.beginPath();
+  ctx.moveTo(-6, -62);
+  ctx.quadraticCurveTo(-26, -58 + flutter, -34, -44 + flutter * 1.6);
+  ctx.quadraticCurveTo(-20, -44, -8, -50);
+  ctx.closePath();
+  ctx.fill();
+  ellipse(ctx, 0, -62, 12, 6, 0);
+  ctx.fill();
+  // Head and wide-brimmed courier hat with a brass badge.
+  ctx.fillStyle = '#eebd93';
+  ellipse(ctx, 1, -72, 12, 13, 0);
+  ctx.fill();
+  ctx.fillStyle = '#4c3520';
+  ellipse(ctx, -2, -78, 12, 7.5, 0);
+  ctx.fill();
+  ctx.fillStyle = '#3a2e22';
+  ellipse(ctx, 6, -71, 1.8, 2.4, 0); ctx.fill();
+  ctx.strokeStyle = '#a06a4a';
+  ctx.lineWidth = 1.9;
+  ctx.beginPath(); ctx.arc(5, -65, 4, 0.3, Math.PI - 0.6); ctx.stroke();
+  ctx.fillStyle = 'rgba(232,130,110,0.5)';
+  ellipse(ctx, 9, -66, 3.6, 2.6, 0); ctx.fill();
+  ctx.fillStyle = '#8a5a3b';
+  ellipse(ctx, 0, -83, 20, 5.5, -0.04);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.moveTo(-11, -83);
+  ctx.quadraticCurveTo(-9, -102, 2, -103);
+  ctx.quadraticCurveTo(13, -101, 12, -83);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = '#c94f42';
+  ctx.fillRect(-11, -88, 23, 6);
+  ctx.fillStyle = '#f2c14e';
+  ellipse(ctx, 8, -85, 3.6, 3.6, 0);
+  ctx.fill();
+  ctx.restore();
+  drawNameLabel(x, y - 118 - bob, 'You · Courier of the Vale');
+}
+// Bess the horse and her parcel cart; the courier rides up front.
+function drawCart(t) {
+  const { x, y, angle } = cart;
+  if (!visible(x, y, 320)) return;
+  const trotting = Math.abs(cart.speedNow) > 12;
+  const gait = trotting ? t * 9 : 0;
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(angle);
+  // Ground shadow stretched along the cart.
+  ctx.fillStyle = 'rgba(38,52,34,0.22)';
+  ellipse(ctx, 6, 20, 118, 30, 0);
+  ctx.fill();
+  // Shafts from cart to horse.
+  ctx.strokeStyle = '#6b4a2f';
+  ctx.lineWidth = 5;
+  ctx.lineCap = 'round';
+  for (const side of [-1, 1]) {
+    ctx.beginPath();
+    ctx.moveTo(-8, side * 26);
+    ctx.lineTo(58, side * 15);
+    ctx.stroke();
+  }
+  // Cart bed with parcels, sacks and a lantern.
+  ctx.fillStyle = '#9a7350';
+  roundRect(ctx, -78, -38, 86, 76, 8);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(80,55,30,0.65)';
+  ctx.lineWidth = 3;
+  for (let py = -24; py <= 24; py += 16) {
+    ctx.beginPath(); ctx.moveTo(-78, py); ctx.lineTo(8, py); ctx.stroke();
+  }
+  ctx.fillStyle = '#b58a5e';
+  roundRect(ctx, -78, -44, 86, 12, 5); ctx.fill();
+  roundRect(ctx, -78, 32, 86, 12, 5); ctx.fill();
+  const parcels = [[-58, -18, 30, 26], [-24, 4, 26, 24],
+                   [-56, 14, 24, 20], [-26, -24, 22, 20]];
+  for (const [px, py, pw, ph] of parcels) {
+    ctx.fillStyle = '#c9a468';
+    roundRect(ctx, px, py, pw, ph, 4);
+    ctx.fill();
+    ctx.strokeStyle = '#8a6a42';
+    ctx.lineWidth = 2.2;
+    roundRect(ctx, px, py, pw, ph, 4);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(px, py + ph / 2); ctx.lineTo(px + pw, py + ph / 2);
+    ctx.moveTo(px + pw / 2, py); ctx.lineTo(px + pw / 2, py + ph);
+    ctx.stroke();
+  }
+  ctx.fillStyle = '#e4d3ac';
+  ellipse(ctx, -8, 22, 15, 11, 0.3);
+  ctx.fill();
+  // Driver's bench.
+  ctx.fillStyle = '#7d5a38';
+  roundRect(ctx, 2, -30, 20, 60, 6);
+  ctx.fill();
+  ctx.fillStyle = '#a4714a';
+  roundRect(ctx, 2, -30, 8, 60, 4);
+  ctx.fill();
+  // Big spoked wheels.
+  for (const side of [-1, 1]) {
+    const wx = -38, wy = side * 46;
+    ctx.save();
+    ctx.translate(wx, wy);
+    ctx.rotate(cart.wheel);
+    ctx.strokeStyle = '#6b4a2f';
+    ctx.lineWidth = 6;
+    ellipse(ctx, 0, 0, 27, 27, 0);
+    ctx.stroke();
+    ctx.lineWidth = 3.4;
+    for (let i = 0; i < 6; i++) {
+      const a = (i / 6) * TAU;
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(Math.cos(a) * 25, Math.sin(a) * 25);
+      ctx.stroke();
+    }
+    ctx.fillStyle = '#4c3520';
+    ellipse(ctx, 0, 0, 7, 7, 0);
+    ctx.fill();
+    ctx.restore();
+  }
+  // Bess: body, neck, head, mane, tail, trotting legs.
+  const legSwing = trotting ? Math.sin(gait) * 13 : 0;
+  ctx.strokeStyle = '#7a5230';
+  ctx.lineWidth = 8;
+  for (const [lx, ly, ph] of [[62, -14, 0], [72, 12, Math.PI],
+                               [118, -13, Math.PI], [128, 12, 0]]) {
+    const sw = trotting ? Math.sin(gait + ph) * 12 : 0;
+    ctx.beginPath();
+    ctx.moveTo(lx, ly);
+    ctx.lineTo(lx + sw * 0.5, ly + 16);
+    ctx.lineTo(lx + sw, ly + 34);
+    ctx.stroke();
+    ctx.fillStyle = '#4c3520';
+    ellipse(ctx, lx + sw + 3, ly + 36, 6, 3.6, 0);
+    ctx.fill();
+  }
+  void legSwing;
+  ctx.fillStyle = '#96683c';
+  ellipse(ctx, 95, -2, 52, 27, 0);
+  ctx.fill();
+  ctx.fillStyle = 'rgba(255,240,210,0.18)';
+  ellipse(ctx, 88, -14, 38, 15, -0.15);
+  ctx.fill();
+  // Harness straps and brass bells.
+  ctx.strokeStyle = '#5d3d22';
+  ctx.lineWidth = 6;
+  ctx.beginPath(); ctx.moveTo(74, -26); ctx.lineTo(80, 22); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(116, -24); ctx.lineTo(120, 20); ctx.stroke();
+  ctx.fillStyle = '#f2c14e';
+  for (const by of [-12, 2, 16]) {
+    ellipse(ctx, 80 + by * 0.1, by, 4, 4, 0);
+    ctx.fill();
+  }
+  // Neck and head, nodding with the trot.
+  const nod = trotting ? Math.sin(gait) * 3.4 : Math.sin(t * 1.4) * 1.6;
+  ctx.strokeStyle = '#96683c';
+  ctx.lineWidth = 24;
+  ctx.beginPath();
+  ctx.moveTo(132, -14);
+  ctx.quadraticCurveTo(156, -30 + nod, 172, -26 + nod);
+  ctx.stroke();
+  ctx.fillStyle = '#96683c';
+  ctx.save();
+  ctx.translate(180, -22 + nod);
+  ctx.rotate(0.5);
+  ellipse(ctx, 0, 0, 26, 13, 0);
+  ctx.fill();
+  ctx.fillStyle = '#c9a07a';
+  ellipse(ctx, 20, 3, 11, 9, 0);
+  ctx.fill();
+  ctx.fillStyle = '#3a2a1a';
+  ellipse(ctx, 26, 1, 2.6, 2.6, 0); ctx.fill();
+  ellipse(ctx, -6, -6, 3, 3.6, 0); ctx.fill();
+  ctx.fillStyle = '#96683c';
+  ctx.beginPath();
+  ctx.moveTo(-16, -10); ctx.lineTo(-12, -24); ctx.lineTo(-4, -12);
+  ctx.closePath(); ctx.fill();
+  ctx.beginPath();
+  ctx.moveTo(-4, -12); ctx.lineTo(2, -25); ctx.lineTo(8, -11);
+  ctx.closePath(); ctx.fill();
+  ctx.restore();
+  // Mane and tail.
+  ctx.fillStyle = '#4c3520';
+  ctx.beginPath();
+  ctx.moveTo(128, -34);
+  ctx.quadraticCurveTo(150, -52 + nod, 172, -44 + nod);
+  ctx.quadraticCurveTo(152, -36 + nod, 140, -20);
+  ctx.quadraticCurveTo(130, -26, 128, -34);
+  ctx.closePath();
+  ctx.fill();
+  const tailSway = Math.sin(t * 2.4) * 7;
+  ctx.beginPath();
+  ctx.moveTo(46, -18);
+  ctx.quadraticCurveTo(28, 2 + tailSway, 34, 34 + tailSway);
+  ctx.quadraticCurveTo(46, 16, 54, -6);
+  ctx.closePath();
+  ctx.fill();
+  // Reins to the driver's hands.
+  if (state.driving) {
+    ctx.strokeStyle = 'rgba(76,53,32,0.85)';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(24, -14);
+    ctx.quadraticCurveTo(100, -34, 168, -30 + nod);
+    ctx.moveTo(24, 14);
+    ctx.quadraticCurveTo(100, 6, 168, -16 + nod);
+    ctx.stroke();
+  }
+  ctx.restore();
+  // The courier seated on the bench (drawn upright, unrotated).
+  if (state.driving) {
+    const seatX = x + Math.cos(angle) * 14;
+    const seatY = y + Math.sin(angle) * 14;
+    const bounce = trotting ? Math.abs(Math.sin(gait)) * 3 : 0;
+    drawPerson(seatX, seatY - 18 - bounce, '#2e7d8c', '#8a5a3b',
+               0, false, null, t, 0.98, true);
+    drawNameLabel(seatX, seatY - 122 - bounce, 'You · driving Bess');
+  }
+}
+// Depth-sorted world: everything standing on the ground, by feet y.
+function drawWorld(t) {
+  drawTerrain(t);
+  const golden = state.dayPhase > 0.78;
+  const drawables = [];
+  const add = (y, fn) => drawables.push([y, fn]);
+  for (const tr of trees) {
+    if (visible(tr.x, tr.y, 190)) add(tr.y, () => drawTree(tr, t));
+  }
+  for (const b of bushes) {
+    if (visible(b.x, b.y, 80)) add(b.y, () => drawBush(b));
+  }
+  for (const r of rocks) {
+    if (visible(r.x, r.y, 80)) add(r.y, () => drawRock(r));
+  }
+  for (const h of HOUSES) {
+    if (visible(h[0], h[1], 300)) add(h[1], () => drawHouse(h, t));
+  }
+  for (const st of STALLS) {
+    if (visible(st[0], st[1], 200)) add(st[1] + 18, () => drawStall(st, t));
+  }
+  for (const a of animals) {
+    if (visible(a.x, a.y, 180)) add(a.y + 30, () => drawAnimal(a, t));
+  }
+  for (const b of boats) {
+    if (visible(b.x, b.y, 240)) add(b.y + 20, () => drawBoat(b, t));
+  }
+  add(1085, () => drawWindmill(t));
+  add(2290, () => drawLighthouse(t, golden));
+  add(455, () => drawCastle(t));
+  add(965, () => drawShrine(t));
+  drawFences();
+  for (const npc of NPCS) add(npc.y + 60, () => drawNPC(npc, t));
+  add(cart.y + 40, () => drawCart(t));
+  add(player.y, () => drawCourier(t));
+  drawables.sort((a, b) => a[0] - b[0]);
+  for (const [, fn] of drawables) fn();
+  drawQuestBeacon(t);
+  drawRouteMarker(t);
+  drawParticles();
+  drawBirds(t);
+  drawCloudShadows(t);
+  drawLighting();
+}
+// Golden beacon over the current delivery target.
+function drawQuestBeacon(t) {
+  if (state.questDone) return;
+  const q = QUESTS[state.questIndex];
+  if (!visible(q.x, q.y, 260)) return;
+  const pulse = (Math.sin(t * 3.2) + 1) / 2;
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  const grad = ctx.createLinearGradient(0, q.y - 230, 0, q.y);
+  grad.addColorStop(0, 'rgba(255,217,138,0)');
+  grad.addColorStop(1, 'rgba(255,217,138,' + (0.34 + pulse * 0.16) + ')');
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.moveTo(q.x - 13, q.y);
+  ctx.lineTo(q.x - 34, q.y - 230);
+  ctx.lineTo(q.x + 34, q.y - 230);
+  ctx.lineTo(q.x + 13, q.y);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+  ctx.strokeStyle = 'rgba(255,200,90,' + (0.85 - pulse * 0.4) + ')';
+  ctx.lineWidth = 4;
+  ellipse(ctx, q.x, q.y + 6, 34 + pulse * 20, 13 + pulse * 7, 0);
+  ctx.stroke();
+  // Floating parcel icon.
+  const fy = q.y - 132 + Math.sin(t * 2.4) * 7;
+  ctx.fillStyle = '#c9a468';
+  roundRect(ctx, q.x - 17, fy - 14, 34, 28, 5);
+  ctx.fill();
+  ctx.strokeStyle = '#8a6a42';
+  ctx.lineWidth = 2.6;
+  roundRect(ctx, q.x - 17, fy - 14, 34, 28, 5);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(q.x - 17, fy); ctx.lineTo(q.x + 17, fy);
+  ctx.moveTo(q.x, fy - 14); ctx.lineTo(q.x, fy + 14);
+  ctx.stroke();
+  ctx.fillStyle = '#c94f42';
+  ellipse(ctx, q.x, fy - 16, 6, 5, 0);
+  ctx.fill();
+}
+// Dashed route to the clicked marker.
+function drawRouteMarker(t) {
+  if (!state.route) return;
+  const r = state.route;
+  ctx.strokeStyle = 'rgba(255,246,220,0.9)';
+  ctx.lineWidth = 4;
+  ctx.setLineDash([14, 12]);
+  ctx.lineDashOffset = -t * 42;
+  ctx.beginPath();
+  ctx.moveTo(player.x, player.y - 6);
+  ctx.quadraticCurveTo((player.x + r.x) / 2,
+                       (player.y + r.y) / 2 - 40, r.x, r.y);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  const pulse = (Math.sin(t * 4) + 1) / 2;
+  ctx.strokeStyle = '#c94f42';
+  ctx.lineWidth = 5;
+  ctx.lineCap = 'round';
+  const s = 13 + pulse * 4;
+  ctx.beginPath();
+  ctx.moveTo(r.x - s, r.y - s); ctx.lineTo(r.x + s, r.y + s);
+  ctx.moveTo(r.x + s, r.y - s); ctx.lineTo(r.x - s, r.y + s);
+  ctx.stroke();
+  ctx.fillStyle = 'rgba(30,42,34,0.75)';
+  const label = Math.round(dist(player.x, player.y, r.x, r.y) / 10) + ' m';
+  ctx.font = '600 14px Georgia, serif';
+  const w = ctx.measureText(label).width + 16;
+  roundRect(ctx, r.x - w / 2, r.y - 48, w, 24, 12);
+  ctx.fill();
+  ctx.fillStyle = '#f6f0e0';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(label, r.x, r.y - 35);
+}
+// Dust kicked up by boots and wheels; sparkles on delivery.
+function spawnParticle(x, y, kind) {
+  particles.push({
+    x, y, kind,
+    vx: (Math.random() - 0.5) * 26,
+    vy: kind === 'sparkle' ? -46 - Math.random() * 40 : -12 - Math.random() * 18,
+    life: 0, maxLife: kind === 'sparkle' ? 0.9 : 0.7,
+    s: kind === 'sparkle' ? 3 + Math.random() * 3 : 6 + Math.random() * 8
+  });
+  if (particles.length > 240) particles.shift();
+}
+function drawParticles() {
+  for (const p of particles) {
+    const f = 1 - p.life / p.maxLife;
+    if (p.kind === 'sparkle') {
+      ctx.fillStyle = 'rgba(255,217,110,' + f + ')';
+      ctx.save();
+      ctx.translate(p.x, p.y);
+      ctx.rotate(p.life * 5);
+      ctx.fillRect(-p.s, -1.6, p.s * 2, 3.2);
+      ctx.fillRect(-1.6, -p.s, 3.2, p.s * 2);
+      ctx.restore();
+    } else {
+      ctx.fillStyle = 'rgba(222,200,160,' + (f * 0.4) + ')';
+      ellipse(ctx, p.x, p.y, p.s * (1.6 - f * 0.6), p.s * 0.55, 0);
+      ctx.fill();
+    }
+  }
+}
+function drawBirds(t) {
+  ctx.strokeStyle = 'rgba(40,54,60,0.75)';
+  ctx.lineWidth = 2.6;
+  ctx.lineCap = 'round';
+  for (const flock of flocks) {
+    const fx = ((flock.x + t * flock.vx) % (WORLD_W + 600)) - 300;
+    const fy = flock.y + Math.sin(t * 0.4 + flock.phase) * 40;
+    if (!visible(fx, fy, 320)) continue;
+    for (let i = 0; i < flock.n; i++) {
+      const side = i % 2 ? 1 : -1;
+      const rank = Math.ceil(i / 2);
+      const bx = fx - rank * 34;
+      const by = fy + side * rank * 22;
+      const flap = Math.sin(t * 9 + flock.phase + i) * 7;
+      ctx.beginPath();
+      ctx.moveTo(bx - 13, by - flap);
+      ctx.quadraticCurveTo(bx - 4, by + 3, bx, by);
+      ctx.quadraticCurveTo(bx + 4, by + 3, bx + 13, by - flap);
+      ctx.stroke();
+    }
+  }
+}
+// Cloud shadows first, then the clouds themselves high above.
+function drawCloudShadows(t) {
+  for (const c of clouds) {
+    const cx = ((c.x + t * c.speed) % (WORLD_W + 700)) - 350;
+    if (!visible(cx, c.y, 460)) continue;
+    ctx.fillStyle = 'rgba(34,58,44,0.09)';
+    ellipse(ctx, cx + 90, c.y + 120, 190 * c.s, 62 * c.s, 0.1);
+    ctx.fill();
+    ellipse(ctx, cx + 210, c.y + 100, 130 * c.s, 48 * c.s, 0.1);
+    ctx.fill();
+  }
+}
+function drawClouds(t) {
+  for (const c of clouds) {
+    const cx = ((c.x + t * c.speed) % (WORLD_W + 700)) - 350;
+    if (!visible(cx, c.y, 460)) continue;
+    if (state.shot && Math.abs(cx - camera.x) < 430 &&
+        Math.abs(c.y - camera.y) < 260) continue;
+    const puffs = [[0, 0, 120, 40], [-95, 10, 82, 32],
+                   [95, 8, 88, 34], [-35, -22, 76, 34], [45, -18, 70, 30]];
+    ctx.fillStyle = 'rgba(255,252,246,0.62)';
+    for (const [px, py, rx, ry] of puffs) {
+      ellipse(ctx, cx + px * c.s, c.y + py * c.s, rx * c.s, ry * c.s, 0);
+      ctx.fill();
+    }
+    ctx.fillStyle = 'rgba(210,224,232,0.34)';
+    ellipse(ctx, cx, c.y + 24 * c.s, 150 * c.s, 30 * c.s, 0);
+    ctx.fill();
+  }
+}
+// Warm daylight grading: noon clarity or golden-hour glow.
+function drawLighting() {
+  const L = camLeft(), Tp = camTop();
+  const golden = clamp((state.dayPhase - 0.72) / 0.28, 0, 1);
+  if (golden > 0) {
+    const grad = ctx.createLinearGradient(L, Tp, L + VIEW_W, Tp + VIEW_H);
+    grad.addColorStop(0, 'rgba(255,150,70,' + (0.30 * golden) + ')');
+    grad.addColorStop(0.6, 'rgba(255,110,80,' + (0.16 * golden) + ')');
+    grad.addColorStop(1, 'rgba(90,50,110,' + (0.20 * golden) + ')');
+    ctx.fillStyle = grad;
+    ctx.fillRect(L, Tp, VIEW_W, VIEW_H);
+    // Low sun disc and haze over the sea side.
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    const sun = ctx.createRadialGradient(
+      L + 150, Tp + 130, 10, L + 150, Tp + 130, 340);
+    sun.addColorStop(0, 'rgba(255,220,150,' + (0.75 * golden) + ')');
+    sun.addColorStop(0.25, 'rgba(255,170,90,' + (0.32 * golden) + ')');
+    sun.addColorStop(1, 'rgba(255,170,90,0)');
+    ctx.fillStyle = sun;
+    ctx.fillRect(L, Tp, VIEW_W, VIEW_H);
+    ctx.restore();
+  } else {
+    const grad = ctx.createLinearGradient(L, Tp, L, Tp + VIEW_H);
+    grad.addColorStop(0, 'rgba(255,248,210,0.10)');
+    grad.addColorStop(1, 'rgba(40,80,60,0.08)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(L, Tp, VIEW_W, VIEW_H);
+  }
+  // Gentle vignette to seat the scene.
+  const vig = ctx.createRadialGradient(
+    camera.x, camera.y, VIEW_H * 0.52, camera.x, camera.y, VIEW_H * 0.98);
+  vig.addColorStop(0, 'rgba(20,34,26,0)');
+  vig.addColorStop(1, 'rgba(20,34,26,0.26)');
+  ctx.fillStyle = vig;
+  ctx.fillRect(L, Tp, VIEW_W, VIEW_H);
+}
+
+/* ---------------- 7. HUD, minimap, map, title ---------------- */
+function panel(x, y, w, h, fill) {
+  ctx.fillStyle = 'rgba(24,36,28,0.55)';
+  roundRect(ctx, x + 4, y + 6, w, h, 16);
+  ctx.fill();
+  ctx.fillStyle = fill || 'rgba(246,238,216,0.94)';
+  roundRect(ctx, x, y, w, h, 16);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(122,94,58,0.75)';
+  ctx.lineWidth = 2.4;
+  roundRect(ctx, x, y, w, h, 16);
+  ctx.stroke();
+  ctx.strokeStyle = 'rgba(122,94,58,0.35)';
+  ctx.lineWidth = 1.4;
+  roundRect(ctx, x + 6, y + 6, w - 12, h - 12, 12);
+  ctx.stroke();
+}
+function drawCoin(x, y, r) {
+  ctx.fillStyle = '#e9b93c';
+  ellipse(ctx, x, y, r, r, 0);
+  ctx.fill();
+  ctx.fillStyle = '#f7d774';
+  ellipse(ctx, x, y, r * 0.72, r * 0.72, 0);
+  ctx.fill();
+  ctx.fillStyle = '#b8860b';
+  ctx.font = '700 ' + Math.round(r * 1.15) + 'px Georgia, serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('S', x, y + 1);
+}
+function drawParcelIcon(x, y, s) {
+  ctx.fillStyle = '#c9a468';
+  roundRect(ctx, x - s, y - s * 0.82, s * 2, s * 1.64, 4);
+  ctx.fill();
+  ctx.strokeStyle = '#8a6a42';
+  ctx.lineWidth = 2.2;
+  roundRect(ctx, x - s, y - s * 0.82, s * 2, s * 1.64, 4);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(x - s, y); ctx.lineTo(x + s, y);
+  ctx.moveTo(x, y - s * 0.82); ctx.lineTo(x, y + s * 0.82);
+  ctx.stroke();
+}
+// Quest panel, purse and controls hint.
+function drawHUD(t) {
+  const q = state.questDone ? null : QUESTS[state.questIndex];
+  panel(18, 16, 372, q ? 132 : 104);
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'alphabetic';
+  ctx.fillStyle = '#8a5a2b';
+  ctx.font = '700 13px Georgia, serif';
+  ctx.fillText('SALTWIND VALE POST', 38, 44);
+  drawParcelIcon(352, 40, 13);
+  if (q) {
+    ctx.fillStyle = '#33402e';
+    ctx.font = '700 23px Georgia, serif';
+    ctx.fillText(q.title, 38, 74);
+    ctx.fillStyle = '#5a6650';
+    ctx.font = '16px Georgia, serif';
+    wrapText(q.text, 38, 98, 330, 20);
+    const d = Math.round(dist(player.x, player.y, q.x, q.y) / 10);
+    const ang = angleTo(player.x, player.y, q.x, q.y);
+    ctx.save();
+    ctx.translate(52, 132);
+    ctx.rotate(ang);
+    ctx.fillStyle = '#c94f42';
+    ctx.beginPath();
+    ctx.moveTo(11, 0); ctx.lineTo(-7, -7); ctx.lineTo(-3, 0); ctx.lineTo(-7, 7);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+    ctx.fillStyle = '#8a5a2b';
+    ctx.font = '700 16px Georgia, serif';
+    ctx.fillText(d + ' m to ' + q.who + '  ·  reward ' + q.reward, 72, 138);
+  } else {
+    ctx.fillStyle = '#33402e';
+    ctx.font = '700 23px Georgia, serif';
+    ctx.fillText('The vale is delivered', 38, 74);
+    ctx.fillStyle = '#5a6650';
+    ctx.font = '16px Georgia, serif';
+    ctx.fillText('Free roam: press M for the map, ride Bess anywhere.', 38, 100);
+  }
+  // Purse strip under the quest panel.
+  panel(18, q ? 158 : 130, 372, 46);
+  const py = (q ? 158 : 130) + 23;
+  drawCoin(48, py, 13);
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#33402e';
+  ctx.font = '700 19px Georgia, serif';
+  ctx.fillText(state.coins + ' coins', 70, py + 7);
+  drawParcelIcon(212, py, 12);
+  ctx.fillText(state.parcels + (state.parcels === 1 ? ' parcel' : ' parcels'),
+               234, py + 7);
+  ctx.fillStyle = '#8a5a2b';
+  ctx.font = '700 15px Georgia, serif';
+  ctx.textAlign = 'right';
+  ctx.fillText(state.driving ? 'driving Bess' : 'on foot', 376, py + 6);
+  ctx.textAlign = 'left';
+  drawMinimap(t);
+  // Controls hint along the bottom.
+  ctx.fillStyle = 'rgba(24,36,28,0.62)';
+  roundRect(ctx, 18, VIEW_H - 52, 640, 38, 19);
+  ctx.fill();
+  ctx.fillStyle = '#f0e8d2';
+  ctx.font = '15px Georgia, serif';
+  ctx.fillText(state.driving
+    ? 'WASD / arrows drive · Shift gallop · E hop off · M map · click set route'
+    : 'WASD / arrows walk · Shift sprint · E interact / drive · M map · click route',
+    38, VIEW_H - 27);
+  // Interact prompt when something is in reach.
+  const prompt = currentPrompt();
+  if (prompt) {
+    ctx.font = '700 18px Georgia, serif';
+    const w = ctx.measureText(prompt).width + 44;
+    ctx.fillStyle = 'rgba(246,238,216,0.96)';
+    roundRect(ctx, VIEW_W / 2 - w / 2, VIEW_H - 118, w, 44, 22);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(122,94,58,0.8)';
+    ctx.lineWidth = 2.4;
+    roundRect(ctx, VIEW_W / 2 - w / 2, VIEW_H - 118, w, 44, 22);
+    ctx.stroke();
+    ctx.fillStyle = '#33402e';
+    ctx.textAlign = 'center';
+    ctx.fillText(prompt, VIEW_W / 2, VIEW_H - 89);
+    ctx.textAlign = 'left';
+  }
+  // Toast banner.
+  if (state.toast && t < state.toastUntil) {
+    const fade = clamp((state.toastUntil - t) / 0.5, 0, 1);
+    ctx.save();
+    ctx.globalAlpha = fade;
+    ctx.font = '700 21px Georgia, serif';
+    const w = ctx.measureText(state.toast).width + 56;
+    ctx.fillStyle = 'rgba(51,64,46,0.92)';
+    roundRect(ctx, VIEW_W / 2 - w / 2, 26, w, 52, 26);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(242,193,78,0.85)';
+    ctx.lineWidth = 2.4;
+    roundRect(ctx, VIEW_W / 2 - w / 2, 26, w, 52, 26);
+    ctx.stroke();
+    ctx.fillStyle = '#f8efdb';
+    ctx.textAlign = 'center';
+    ctx.fillText(state.toast, VIEW_W / 2, 60);
+    ctx.restore();
+    ctx.textAlign = 'left';
+  }
+  // Speech bubble over whoever just spoke.
+  if (state.bubble && t < state.bubbleUntil) {
+    const b = state.bubble;
+    const sx = b.x - camLeft(), sy = b.y - camTop() - 138;
+    ctx.font = 'italic 16px Georgia, serif';
+    const lines = wrapLines(b.text, 280);
+    const w = Math.max(...lines.map(l => ctx.measureText(l).width)) + 32;
+    const h = lines.length * 21 + 22;
+    ctx.fillStyle = 'rgba(255,252,244,0.96)';
+    roundRect(ctx, sx - w / 2, sy - h, w, h, 14);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(sx - 9, sy - 2);
+    ctx.lineTo(sx + 9, sy - 2);
+    ctx.lineTo(sx, sy + 14);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#3d4a38';
+    ctx.textAlign = 'center';
+    lines.forEach((line, i) => {
+      ctx.fillText(line, sx, sy - h + 28 + i * 21);
+    });
+    ctx.textAlign = 'left';
+  }
+}
+function wrapLines(text, maxWidth) {
+  const words = text.split(' ');
+  const lines = [];
+  let line = '';
+  for (const word of words) {
+    const test = line ? line + ' ' + word : word;
+    if (ctx.measureText(test).width > maxWidth && line) {
+      lines.push(line);
+      line = word;
+    } else {
+      line = test;
+    }
+  }
+  if (line) lines.push(line);
+  return lines;
+}
+function wrapText(text, x, y, maxWidth, lineHeight) {
+  const lines = wrapLines(text, maxWidth);
+  lines.forEach((line, i) => ctx.fillText(line, x, y + i * lineHeight));
+  return lines.length;
+}
+// Minimap: the whole vale in miniature, top right.
+function drawMinimap(t) {
+  const mw = 238, mh = 170;
+  const mx = VIEW_W - mw - 18, my = 16;
+  panel(mx - 8, my - 8, mw + 16, mh + 40);
+  ctx.save();
+  roundRect(ctx, mx, my, mw, mh, 10);
+  ctx.clip();
+  drawMapArt(mx, my, mw, mh, false, t);
+  ctx.restore();
+  ctx.strokeStyle = 'rgba(122,94,58,0.7)';
+  ctx.lineWidth = 2;
+  roundRect(ctx, mx, my, mw, mh, 10);
+  ctx.stroke();
+  ctx.fillStyle = '#8a5a2b';
+  ctx.font = '700 14px Georgia, serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('SALTWIND VALE · M for map', mx + mw / 2, my + mh + 24);
+  ctx.textAlign = 'left';
+}
+// Shared cartography for minimap and the parchment map.
+function drawMapArt(mx, my, mw, mh, labelled, t) {
+  const sx = mw / WORLD_W, sy = mh / WORLD_H;
+  const X = wx => mx + wx * sx;
+  const Y = wy => my + wy * sy;
+  ctx.fillStyle = labelled ? '#e9dcba' : '#8fbf62';
+  ctx.fillRect(mx, my, mw, mh);
+  // Highland wash and forest blobs.
+  ctx.fillStyle = labelled ? 'rgba(154,160,107,0.55)' : '#9aa06b';
+  ctx.beginPath();
+  ctx.moveTo(X(760), my);
+  ctx.lineTo(mx + mw, my);
+  ctx.lineTo(mx + mw, Y(300));
+  ctx.bezierCurveTo(X(3400), Y(470), X(2450), Y(500), X(1650), Y(430));
+  ctx.bezierCurveTo(X(1100), Y(560), X(820), Y(420), X(760), Y(260));
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = labelled ? 'rgba(62,122,68,0.34)' : 'rgba(43,84,48,0.42)';
+  for (const [fx, fy, frx, fry] of [[1350, 720, 620, 430], [3450, 1750, 520, 430],
+      [900, 1520, 330, 380], [2750, 2550, 620, 330]]) {
+    ellipse(ctx, X(fx), Y(fy), frx * sx, fry * sy, 0.2);
+    ctx.fill();
+  }
+  // Fields as pale patches.
+  ctx.fillStyle = labelled ? 'rgba(217,180,92,0.6)' : 'rgba(217,180,92,0.75)';
+  for (const f of FIELDS) {
+    ctx.fillRect(X(f[0] - f[2] / 2), Y(f[1] - f[3] / 2), f[2] * sx, f[3] * sy);
+  }
+  // Sea and beach.
+  ctx.fillStyle = labelled ? '#7fb6c4' : '#2e87a8';
+  ctx.beginPath();
+  ctx.moveTo(mx, my);
+  for (let wy = 0; wy <= WORLD_H; wy += 120) ctx.lineTo(X(shoreX(wy)), Y(wy));
+  ctx.lineTo(mx, my + mh);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = '#ecd9a4';
+  ctx.lineWidth = Math.max(2, 46 * sx);
+  ctx.beginPath();
+  for (let wy = 0; wy <= WORLD_H; wy += 120) {
+    const px = X(shoreX(wy) + 40);
+    if (wy === 0) ctx.moveTo(px, Y(wy)); else ctx.lineTo(px, Y(wy));
+  }
+  ctx.stroke();
+  // Lake and river.
+  ctx.fillStyle = labelled ? '#7fb6c4' : '#3f96b4';
+  ellipse(ctx, X(LAKE.x), Y(LAKE.y), LAKE.rx * sx, LAKE.ry * sy, 0);
+  ctx.fill();
+  ctx.strokeStyle = labelled ? '#5d9db2' : '#3588ab';
+  ctx.lineWidth = Math.max(2.4, (labelled ? 52 : 84) * sx);
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+  const riverPts = labelled ? RIVER.slice(1, 9) : RIVER;
+  ctx.beginPath();
+  ctx.moveTo(X(riverPts[0][0]), Y(riverPts[0][1]));
+  for (let i = 1; i < riverPts.length; i++) {
+    ctx.lineTo(X(riverPts[i][0]), Y(riverPts[i][1]));
+  }
+  ctx.stroke();
+  if (labelled) {
+    // Ink dots for trees and meadow texture on the parchment.
+    ctx.fillStyle = 'rgba(62,110,64,0.55)';
+    for (let i = 0; i < 320; i++) {
+      const fx = 700 + ((i * 1543) % 3400);
+      const fy = 120 + ((i * 987) % 2760);
+      const inForest = [[1350, 720, 620, 430], [3450, 1750, 520, 430],
+        [900, 1520, 330, 380], [2750, 2550, 620, 330]].some(([cx, cy, rx, ry]) => {
+          const dx = (fx - cx) / rx, dy = (fy - cy) / ry;
+          return dx * dx + dy * dy < 0.92;
+        });
+      if (!inForest) continue;
+      ellipse(ctx, X(fx), Y(fy), 3.2, 3.2, 0);
+      ctx.fill();
+    }
+    ctx.fillStyle = 'rgba(150,124,74,0.5)';
+    for (let i = 0; i < 200; i++) {
+      const fx = 760 + ((i * 2011) % 3300);
+      const fy = 140 + ((i * 1327) % 2720);
+      ellipse(ctx, X(fx), Y(fy), 2.2, 2.2, 0);
+      ctx.fill();
+    }
+    ctx.fillStyle = 'rgba(76,61,40,0.72)';
+    ctx.font = 'italic 700 21px Georgia, serif';
+    ctx.textAlign = 'center';
+    ctx.save();
+    ctx.translate(X(240), Y(1500));
+    ctx.rotate(-Math.PI / 2);
+    ctx.fillText('T H E   S A L T W I N D   S E A', 0, 0);
+    ctx.restore();
+    ctx.fillText('Mirror Lake', X(3260), Y(700));
+    ctx.save();
+    ctx.translate(X(1520), Y(1660));
+    ctx.rotate(0.72);
+    ctx.fillText('River Salt', 0, 0);
+    ctx.restore();
+    ctx.fillText('Southern Meadows', X(2700), Y(2740));
+    ctx.fillText('the Pinewood', X(1180), Y(560));
+    ctx.textAlign = 'left';
+  }
+  // Roads.
+  ctx.strokeStyle = labelled ? '#b08d57' : '#e4c995';
+  ctx.lineWidth = Math.max(1.8, (labelled ? 26 : 40) * sx);
+  for (const road of ROADS) {
+    ctx.beginPath();
+    ctx.moveTo(X(road[0][0]), Y(road[0][1]));
+    for (let i = 1; i < road.length; i++) ctx.lineTo(X(road[i][0]), Y(road[i][1]));
+    ctx.stroke();
+  }
+  // Bridge tick.
+  ctx.strokeStyle = '#8a6a48';
+  ctx.lineWidth = Math.max(3, 60 * sx);
+  ctx.beginPath();
+  ctx.moveTo(X(BRIDGE.ax), Y(BRIDGE.ay));
+  ctx.lineTo(X(BRIDGE.bx), Y(BRIDGE.by));
+  ctx.stroke();
+  // Route line and quest marker.
+  if (state.route) {
+    ctx.strokeStyle = '#c94f42';
+    ctx.lineWidth = 2.4;
+    ctx.setLineDash([6, 5]);
+    ctx.beginPath();
+    ctx.moveTo(X(player.x), Y(player.y));
+    ctx.lineTo(X(state.route.x), Y(state.route.y));
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+  if (!state.questDone) {
+    const q = QUESTS[state.questIndex];
+    ctx.strokeStyle = 'rgba(201,79,66,0.9)';
+    ctx.lineWidth = 2.4;
+    ctx.setLineDash([7, 6]);
+    ctx.lineDashOffset = -t * 26;
+    ctx.beginPath();
+    ctx.moveTo(X(player.x), Y(player.y));
+    ctx.quadraticCurveTo(X((player.x + q.x) / 2),
+                         Y((player.y + q.y) / 2 - 160), X(q.x), Y(q.y));
+    ctx.stroke();
+    ctx.setLineDash([]);
+    const pulse = (Math.sin(t * 4) + 1) / 2;
+    ctx.fillStyle = '#c94f42';
+    ellipse(ctx, X(q.x), Y(q.y), 6 + pulse * 2.4, 6 + pulse * 2.4, 0);
+    ctx.fill();
+    ctx.fillStyle = '#fff6e0';
+    ellipse(ctx, X(q.x), Y(q.y), 2.6, 2.6, 0);
+    ctx.fill();
+  }
+  // Place dots and labels.
+  for (const p of PLACES) {
+    ctx.fillStyle = '#6b4a2f';
+    ellipse(ctx, X(p.x), Y(p.y), labelled ? 5 : 3.4, labelled ? 5 : 3.4, 0);
+    ctx.fill();
+    ctx.fillStyle = '#f6f0e0';
+    ellipse(ctx, X(p.x), Y(p.y), 1.8, 1.8, 0);
+    ctx.fill();
+    if (labelled) {
+      ctx.fillStyle = '#4c3d28';
+      ctx.font = '700 19px Georgia, serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(p.name, X(p.x), Y(p.y) - 14);
+    }
+  }
+  // Cart marker and the player arrow.
+  ctx.fillStyle = '#8a5a3b';
+  ctx.fillRect(X(cart.x) - 3.4, Y(cart.y) - 3.4, 6.8, 6.8);
+  ctx.save();
+  ctx.translate(X(player.x), Y(player.y));
+  ctx.rotate(state.driving ? cart.angle
+    : Math.atan2(player.vy, player.vx) || -Math.PI / 2);
+  ctx.fillStyle = '#ffffff';
+  ctx.strokeStyle = '#2e5a66';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(10, 0); ctx.lineTo(-7, -6.4); ctx.lineTo(-3.4, 0); ctx.lineTo(-7, 6.4);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+  ctx.restore();
+  if (labelled) {
+    ctx.fillStyle = '#2e5a66';
+    ctx.font = '700 17px Georgia, serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('You are here', X(player.x), Y(player.y) + 30);
+    ctx.textAlign = 'left';
+  }
+}
+// Full-screen parchment map (M).
+function drawParchmentMap(t) {
+  ctx.fillStyle = 'rgba(26,36,28,0.66)';
+  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+  const mx = 120, my = 40, mw = VIEW_W - 240, mh = VIEW_H - 182;
+  // Parchment sheet with burnt-edge shading.
+  ctx.fillStyle = 'rgba(0,0,0,0.4)';
+  roundRect(ctx, mx - 14, my - 8, mw + 28, mh + 96, 18);
+  ctx.fill();
+  const grad = ctx.createRadialGradient(
+    VIEW_W / 2, VIEW_H / 2, 180, VIEW_W / 2, VIEW_H / 2, 760);
+  grad.addColorStop(0, '#f4e8c8');
+  grad.addColorStop(0.8, '#ecd9ae');
+  grad.addColorStop(1, '#d9bd85');
+  ctx.fillStyle = grad;
+  roundRect(ctx, mx - 22, my - 22, mw + 44, mh + 110, 18);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(122,94,58,0.8)';
+  ctx.lineWidth = 3;
+  roundRect(ctx, mx - 22, my - 22, mw + 44, mh + 110, 18);
+  ctx.stroke();
+  ctx.strokeStyle = 'rgba(122,94,58,0.45)';
+  ctx.lineWidth = 1.6;
+  roundRect(ctx, mx - 12, my - 12, mw + 24, mh + 90, 14);
+  ctx.stroke();
+  ctx.save();
+  roundRect(ctx, mx, my, mw, mh, 10);
+  ctx.clip();
+  drawMapArt(mx, my, mw, mh, true, t);
+  ctx.restore();
+  ctx.strokeStyle = 'rgba(122,94,58,0.65)';
+  ctx.lineWidth = 2.4;
+  roundRect(ctx, mx, my, mw, mh, 10);
+  ctx.stroke();
+  // Title, compass rose and legend.
+  ctx.fillStyle = '#4c3d28';
+  ctx.font = '700 34px Georgia, serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('The Vale of Saltwind', VIEW_W / 2, my + mh + 42);
+  ctx.font = 'italic 17px Georgia, serif';
+  ctx.fillStyle = '#7a6440';
+  ctx.fillText('red dashed line: your delivery · white arrow: you · M to close',
+               VIEW_W / 2, my + mh + 70);
+  drawCompass(mx + mw - 64, my + 66);
+  ctx.textAlign = 'left';
+}
+function drawCompass(x, y) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.fillStyle = 'rgba(246,238,216,0.85)';
+  ellipse(ctx, 0, 0, 44, 44, 0);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(122,94,58,0.8)';
+  ctx.lineWidth = 2;
+  ellipse(ctx, 0, 0, 44, 44, 0);
+  ctx.stroke();
+  for (let i = 0; i < 8; i++) {
+    const a = (i / 8) * TAU;
+    const long = i % 2 === 0;
+    ctx.fillStyle = i === 0 ? '#c94f42' : '#8a6a48';
+    ctx.beginPath();
+    ctx.moveTo(Math.cos(a - 0.16) * 10, Math.sin(a - 0.16) * 10);
+    ctx.lineTo(Math.cos(a) * (long ? 38 : 26), Math.sin(a) * (long ? 38 : 26));
+    ctx.lineTo(Math.cos(a + 0.16) * 10, Math.sin(a + 0.16) * 10);
+    ctx.closePath();
+    ctx.fill();
+  }
+  ctx.fillStyle = '#4c3d28';
+  ctx.font = '700 17px Georgia, serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('N', 0, -50);
+  ctx.restore();
+  ctx.textAlign = 'left';
+}
+// Title screen over a slow pan of Bramblewick.
+function drawTitle(t) {
+  const grad = ctx.createLinearGradient(0, 0, 0, VIEW_H);
+  grad.addColorStop(0, 'rgba(24,42,38,0.42)');
+  grad.addColorStop(0.55, 'rgba(24,42,38,0.10)');
+  grad.addColorStop(1, 'rgba(24,42,38,0.58)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = 'rgba(30,42,34,0.55)';
+  ctx.font = '700 92px Georgia, serif';
+  ctx.fillText('SALTWIND VALE', VIEW_W / 2 + 4, 154);
+  ctx.fillStyle = '#fdf6e0';
+  ctx.fillText('SALTWIND VALE', VIEW_W / 2, 150);
+  ctx.font = 'italic 26px Georgia, serif';
+  ctx.fillStyle = '#ffe9b8';
+  ctx.fillText('an open-world courier adventure', VIEW_W / 2, 196);
+  // Ornamental rule with a parcel at its heart.
+  ctx.strokeStyle = 'rgba(255,233,184,0.85)';
+  ctx.lineWidth = 2.4;
+  ctx.beginPath();
+  ctx.moveTo(VIEW_W / 2 - 300, 224); ctx.lineTo(VIEW_W / 2 - 34, 224);
+  ctx.moveTo(VIEW_W / 2 + 34, 224); ctx.lineTo(VIEW_W / 2 + 300, 224);
+  ctx.stroke();
+  drawParcelIcon(VIEW_W / 2, 224, 15);
+  panel(VIEW_W / 2 - 340, 452, 680, 168);
+  ctx.fillStyle = '#33402e';
+  ctx.font = '19px Georgia, serif';
+  ctx.fillText('Cross a living valley on foot or by horse cart. Deliver parcels', VIEW_W / 2, 492);
+  ctx.fillText('to villages, a windmill, a lighthouse, a castle and a lake dock.', VIEW_W / 2, 520);
+  ctx.font = '700 18px Georgia, serif';
+  ctx.fillStyle = '#8a5a2b';
+  ctx.fillText('WASD / arrows move · Shift sprint · E talk & drive · M map · click set route',
+               VIEW_W / 2, 556);
+  const pulse = 0.72 + Math.sin(t * 3) * 0.28;
+  ctx.save();
+  ctx.globalAlpha = pulse;
+  ctx.fillStyle = '#c94f42';
+  ctx.font = '700 27px Georgia, serif';
+  ctx.fillText('Click or press Enter to start', VIEW_W / 2, 600);
+  ctx.restore();
+  ctx.textAlign = 'left';
+}
+function drawPause() {
+  ctx.fillStyle = 'rgba(24,36,28,0.6)';
+  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+  panel(VIEW_W / 2 - 230, VIEW_H / 2 - 110, 460, 220);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#33402e';
+  ctx.font = '700 40px Georgia, serif';
+  ctx.fillText('Paused', VIEW_W / 2, VIEW_H / 2 - 40);
+  ctx.font = '18px Georgia, serif';
+  ctx.fillStyle = '#5a6650';
+  ctx.fillText('The vale waits for you, courier.', VIEW_W / 2, VIEW_H / 2 - 4);
+  ctx.fillText('WASD move · Shift sprint · E interact', VIEW_W / 2, VIEW_H / 2 + 34);
+  ctx.fillText('M map · P resume · click set route', VIEW_W / 2, VIEW_H / 2 + 62);
+  ctx.textAlign = 'left';
+}
+
+/* ---------------- 8. Input, movement, quests, sound ---------------- */
+const keys = new Set();
+let audioCtx = null;
+function beep(freq, dur, type, gain) {
+  try {
+    if (!audioCtx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      audioCtx = new AC();
+    }
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    const osc = audioCtx.createOscillator();
+    const amp = audioCtx.createGain();
+    osc.type = type || 'sine';
+    osc.frequency.value = freq;
+    amp.gain.setValueAtTime(gain || 0.08, audioCtx.currentTime);
+    amp.gain.exponentialRampToValueAtTime(
+      0.0001, audioCtx.currentTime + (dur || 0.16));
+    osc.connect(amp);
+    amp.connect(audioCtx.destination);
+    osc.start();
+    osc.stop(audioCtx.currentTime + (dur || 0.16));
+  } catch (err) { /* sound is a garnish, never a blocker */ }
+}
+function chime(notes) {
+  notes.forEach((n, i) => setTimeout(() => beep(n, 0.22, 'triangle', 0.09), i * 95));
+}
+function startGame() {
+  if (state.mode !== 'title') return;
+  state.mode = 'play';
+  toast('New delivery: ' + QUESTS[0].title, 4);
+  chime([523, 659, 784]);
+}
+window.addEventListener('keydown', ev => {
+  const k = ev.key.toLowerCase();
+  if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright', ' '].includes(k)) {
+    ev.preventDefault();
+  }
+  if (state.mode === 'title' && (k === 'enter' || k === ' ')) {
+    startGame();
+    return;
+  }
+  if (k === 'p' && (state.mode === 'play' || state.mode === 'pause')) {
+    state.mode = state.mode === 'play' ? 'pause' : 'play';
+    return;
+  }
+  if (state.mode !== 'play') return;
+  if (k === 'm' && !ev.repeat) {
+    state.mapOpen = !state.mapOpen;
+    beep(state.mapOpen ? 660 : 440, 0.12, 'triangle', 0.05);
+    return;
+  }
+  if (k === 'e' && !ev.repeat) {
+    interact();
+    return;
+  }
+  keys.add(k);
+});
+window.addEventListener('keyup', ev => keys.delete(ev.key.toLowerCase()));
+canvas.addEventListener('click', ev => {
+  if (state.mode === 'title') {
+    startGame();
+    return;
+  }
+  if (state.mode !== 'play' || state.mapOpen) return;
+  const rect = canvas.getBoundingClientRect();
+  const cx = (ev.clientX - rect.left) / rect.width * VIEW_W;
+  const cy = (ev.clientY - rect.top) / rect.height * VIEW_H;
+  const wx = clamp(cx + camLeft(), 40, WORLD_W - 40);
+  const wy = clamp(cy + camTop(), 40, WORLD_H - 40);
+  state.route = { x: wx, y: wy };
+  beep(880, 0.09, 'sine', 0.045);
+  for (let i = 0; i < 6; i++) spawnParticle(wx, wy, 'sparkle');
+});
+function inputVector() {
+  let x = 0, y = 0;
+  if (keys.has('a') || keys.has('arrowleft')) x -= 1;
+  if (keys.has('d') || keys.has('arrowright')) x += 1;
+  if (keys.has('w') || keys.has('arrowup')) y -= 1;
+  if (keys.has('s') || keys.has('arrowdown')) y += 1;
+  const len = Math.hypot(x, y) || 1;
+  return { x: x / len, y: y / len, active: x !== 0 || y !== 0 };
+}
+// Solid things: water, walls, trunks, landmarks.
+function blocked(x, y, radius) {
+  if (x < 46 || y < 40 || x > WORLD_W - 46 || y > WORLD_H - 36) return true;
+  if (inWater(x, y, radius - 26)) return true;
+  for (const h of HOUSES) {
+    if (Math.abs(x - h[0]) < h[2] / 2 + radius &&
+        y > h[1] - 74 - radius && y < h[1] + 12 + radius) return true;
+  }
+  for (const st of STALLS) {
+    if (Math.abs(x - st[0]) < 54 + radius &&
+        Math.abs(y - st[1]) < 26 + radius) return true;
+  }
+  const solids = [
+    [2380, 1085, 58], [655, 2290, 50], [1500, 965, 44],
+    [2120, 455, 150]
+  ];
+  for (const [sx, sy, sr] of solids) {
+    if (dist(x, y, sx, sy) < sr + radius) return true;
+  }
+  if (Math.abs(x - 2120) < 196 + radius && y > 350 && y < 472 + radius) {
+    return true;
+  }
+  for (const tr of trees) {
+    if (Math.abs(tr.x - x) > 40 || Math.abs(tr.y - y) > 40) continue;
+    if (dist(x, y, tr.x, tr.y) < 11 * tr.s + radius) return true;
+  }
+  return false;
+}
+// Move with axis-separated sliding so walls feel kind.
+function moveEntity(ent, dx, dy, radius) {
+  if (!blocked(ent.x + dx, ent.y, radius)) ent.x += dx;
+  if (!blocked(ent.x, ent.y + dy, radius)) ent.y += dy;
+}
+function nearestNPC(range) {
+  let best = null, bestD = range;
+  for (const npc of NPCS) {
+    const d = dist(player.x, player.y, npc.px || npc.x, npc.py || npc.y);
+    if (d < bestD) { bestD = d; best = npc; }
+  }
+  return best;
+}
+function questInReach() {
+  if (state.questDone || state.driving) return false;
+  const q = QUESTS[state.questIndex];
+  return dist(player.x, player.y, q.x, q.y) < 105;
+}
+function currentPrompt() {
+  if (state.mode !== 'play' || state.mapOpen) return null;
+  if (state.driving) return 'E — hop off the cart';
+  if (questInReach()) {
+    return 'E — deliver to ' + QUESTS[state.questIndex].who;
+  }
+  if (dist(player.x, player.y, cart.x, cart.y) < 120) {
+    return 'E — drive Bess the horse cart';
+  }
+  const npc = nearestNPC(88);
+  if (npc) return 'E — talk to ' + npc.name;
+  return null;
+}
+function interact() {
+  if (state.driving) {
+    state.driving = false;
+    player.x = cart.x + Math.cos(cart.angle + Math.PI / 2) * 74;
+    player.y = cart.y + Math.sin(cart.angle + Math.PI / 2) * 74 + 26;
+    toast('Bess waits patiently, ears twitching.', 2.6);
+    beep(392, 0.14, 'triangle', 0.06);
+    return;
+  }
+  if (questInReach()) {
+    completeQuest();
+    return;
+  }
+  if (dist(player.x, player.y, cart.x, cart.y) < 120) {
+    state.driving = true;
+    player.x = cart.x;
+    player.y = cart.y;
+    toast('Driving Bess — Shift to gallop, E to hop off.', 3.2);
+    chime([440, 554]);
+    return;
+  }
+  const npc = nearestNPC(88);
+  if (npc) {
+    bubble(npc.px || npc.x, npc.py || npc.y, npc.line);
+    beep(587, 0.12, 'triangle', 0.05);
+  }
+}
+function completeQuest() {
+  const q = QUESTS[state.questIndex];
+  state.coins += q.reward;
+  bubble(q.x, q.y, q.done);
+  for (let i = 0; i < 26; i++) {
+    spawnParticle(q.x + (Math.random() - 0.5) * 70,
+                  q.y - 40 - Math.random() * 50, 'sparkle');
+  }
+  chime([659, 784, 988, 1319]);
+  state.questIndex++;
+  if (state.questIndex >= QUESTS.length) {
+    state.questDone = true;
+    state.parcels = 0;
+    toast('Round complete! +' + q.reward + ' coins · the vale is yours', 5);
+  } else {
+    state.parcels = 1;
+    toast('Delivered! +' + q.reward + ' coins · next: ' +
+          QUESTS[state.questIndex].title, 4.4);
+  }
+  state.route = null;
+}
+let dustTimer = 0;
+function update(dt, t) {
+  // Particles always settle, even on the title screen.
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.life += dt;
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    if (p.life >= p.maxLife) particles.splice(i, 1);
+  }
+  if (state.mode === 'title') {
+    camera.x = 1280 + Math.sin(t * 0.07) * 190;
+    camera.y = 2045 + Math.cos(t * 0.055) * 70;
+    return;
+  }
+  if (state.mode !== 'play' || state.mapOpen) return;
+  // The day drifts toward golden hour over about seven minutes.
+  state.dayPhase = 0.3 + ((t / 420) % 0.72);
+  const input = inputVector();
+  const sprint = keys.has('shift');
+  dustTimer -= dt;
+  if (state.driving) {
+    const maxSpeed = sprint ? 660 : 470;
+    if (input.active) {
+      const desired = Math.atan2(input.y, input.x);
+      let turn = desired - cart.angle;
+      while (turn > Math.PI) turn -= TAU;
+      while (turn < -Math.PI) turn += TAU;
+      cart.angle += clamp(turn, -2.6 * dt, 2.6 * dt);
+      cart.speedNow = Math.min(maxSpeed, cart.speedNow + 560 * dt);
+    } else {
+      cart.speedNow = Math.max(0, cart.speedNow - 620 * dt);
+    }
+    const dx = Math.cos(cart.angle) * cart.speedNow * dt;
+    const dy = Math.sin(cart.angle) * cart.speedNow * dt;
+    const beforeX = cart.x, beforeY = cart.y;
+    moveEntity(cart, dx, dy, 34);
+    if (Math.abs(cart.x - beforeX) + Math.abs(cart.y - beforeY) <
+        Math.abs(dx) + Math.abs(dy) - 0.01) {
+      cart.speedNow *= 0.55; // bumped something solid
+    }
+    cart.wheel += cart.speedNow * dt / 27;
+    player.x = cart.x;
+    player.y = cart.y;
+    player.face = Math.cos(cart.angle) >= 0 ? 1 : -1;
+    player.moving = cart.speedNow > 20;
+    if (cart.speedNow > 240 && dustTimer <= 0) {
+      dustTimer = 0.05;
+      spawnParticle(cart.x - Math.cos(cart.angle) * 60,
+                    cart.y - Math.sin(cart.angle) * 60 + 34, 'dust');
+    }
+    if (state.route &&
+        dist(player.x, player.y, state.route.x, state.route.y) < 46) {
+      state.route = null;
+      toast('Route marker reached.', 2.2);
+      beep(784, 0.14, 'triangle', 0.06);
+    }
+  } else {
+    const speed = sprint ? 368 : 238;
+    player.moving = input.active;
+    player.speedNow = input.active ? speed : 0;
+    if (input.active) {
+      player.vx = input.x * speed;
+      player.vy = input.y * speed;
+      if (Math.abs(input.x) > 0.12) player.face = input.x > 0 ? 1 : -1;
+      player.dir = Math.abs(input.y) > Math.abs(input.x)
+        ? (input.y > 0 ? 'down' : 'up')
+        : (input.x > 0 ? 'right' : 'left');
+      player.walkPhase += dt * (sprint ? 13.5 : 10);
+      moveEntity(player, player.vx * dt, player.vy * dt, 15);
+      if (sprint && dustTimer <= 0) {
+        dustTimer = 0.09;
+        spawnParticle(player.x - input.x * 14, player.y + 4, 'dust');
+      }
+    } else {
+      player.vx *= 0.8;
+      player.vy *= 0.8;
+    }
+    if (state.route &&
+        dist(player.x, player.y, state.route.x, state.route.y) < 34) {
+      state.route = null;
+      toast('Route marker reached.', 2.2);
+      beep(784, 0.14, 'triangle', 0.06);
+    }
+  }
+  // Camera follows with a little lookahead, clamped to the vale.
+  const lookX = state.driving ? Math.cos(cart.angle) * 90 : player.vx * 0.22;
+  const lookY = state.driving ? Math.sin(cart.angle) * 60 : player.vy * 0.22;
+  const targetX = clamp(player.x + lookX, VIEW_W / 2 - 60, WORLD_W - VIEW_W / 2 + 60);
+  const targetY = clamp(player.y + lookY, VIEW_H / 2 - 40, WORLD_H - VIEW_H / 2 + 40);
+  const ease = 1 - Math.pow(0.0018, dt);
+  camera.x += (targetX - camera.x) * ease;
+  camera.y += (targetY - camera.y) * ease;
+}
+
+/* ---------------- 9. Screenshot poses and main loop ---------------- */
+// ?shot=1..4 stages a composed, deterministic scene for renders:
+// fixed clock, fixed sun, no title screen.
+function applyShotPose(n) {
+  state.shot = n;
+  state.mode = 'play';
+  state.time = 14.2;
+  if (n === 1) {
+    // Bramblewick market: houses, stalls, villagers, cart, first quest.
+    state.dayPhase = 0.34;
+    state.questIndex = 0;
+    state.coins = 24;
+    player.x = 1248; player.y = 2208; player.face = 1;
+    player.moving = true; player.walkPhase = 2.1;
+    cart.x = 1472; cart.y = 2192; cart.angle = -0.18;
+    camera.x = 1362; camera.y = 2076;
+  } else if (n === 2) {
+    // Driving Bess over the river bridge toward the windmill.
+    state.dayPhase = 0.4;
+    state.questIndex = 1;
+    state.coins = 36;
+    state.driving = true;
+    cart.x = 1896; cart.y = 1172; cart.angle = -0.52;
+    cart.speedNow = 430; cart.wheel = 1.3;
+    player.x = cart.x; player.y = cart.y; player.face = 1;
+    camera.x = 2052; camera.y = 1128;
+    for (let i = 0; i < 9; i++) {
+      particles.push({
+        x: cart.x - 60 - i * 17, y: cart.y + 52 + i * 13,
+        kind: 'dust', vx: 0, vy: 0, life: i * 0.06,
+        maxLife: 0.75, s: 8 + i * 1.6
+      });
+    }
+  } else if (n === 3) {
+    // The parchment map, mid-round, route to the lighthouse.
+    state.dayPhase = 0.36;
+    state.questIndex = 2;
+    state.coins = 66;
+    state.mapOpen = true;
+    player.x = 2300; player.y = 1410; player.face = 1;
+    cart.x = 2386; cart.y = 1462; cart.angle = 0.5;
+    camera.x = 2300; camera.y = 1410;
+  } else if (n === 4) {
+    // Golden hour at the lighthouse, keeper waiting in the beacon.
+    state.dayPhase = 0.93;
+    state.questIndex = 2;
+    state.coins = 66;
+    player.x = 815; player.y = 2392; player.face = -1;
+    player.moving = true; player.walkPhase = 4.4;
+    cart.x = 1006; cart.y = 2346; cart.angle = 3.04;
+    camera.x = 748; camera.y = 2258;
+    bubble(735, 2355, 'Salt wind, gull cries, and a lamp that never sleeps.');
+    state.bubbleUntil = state.time + 99;
+  }
+}
+const shotParam = new URLSearchParams(window.location.search).get('shot');
+if (shotParam) applyShotPose(clamp(parseInt(shotParam, 10) || 1, 1, 4));
+
+let lastStamp = performance.now();
+const bootStamp = lastStamp;
+function frame(now) {
+  const dt = clamp((now - lastStamp) / 1000, 0, 0.05);
+  lastStamp = now;
+  const t = state.shot ? state.time : (now - bootStamp) / 1000;
+  if (!state.shot) state.time = t;
+  if (!state.shot) update(dt, t);
+  // World pass in world coordinates.
+  ctx.setTransform(1, 0, 0, 1, -camLeft(), -camTop());
+  drawWorld(t);
+  drawClouds(t);
+  // Screen pass for interface.
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  if (state.mode === 'title') {
+    drawTitle(t);
+  } else {
+    drawHUD(t);
+    if (state.mapOpen) drawParchmentMap(t);
+    if (state.mode === 'pause') drawPause();
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+// A small handle for smoke tests; harmless in play.
+window.__saltwind = { state, player, cart, QUESTS, PLACES };
+</script>
+</body>
+</html>
